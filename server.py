@@ -630,15 +630,21 @@ def printer_layers(p):
 
 
 def with_layers(body):
-    """The public printer list with 'layer_current' and 'layer_total' added to busy
-    printers, for the page. Returned untouched if anything about it is unexpected."""
+    """The public printer list for the page, with 'firmware_version' added to each printer
+    and 'layer_current' and 'layer_total' to busy ones. Returned untouched if anything about it is unexpected."""
     try:
         reply = json.loads(body)
         data = reply.get("data", reply) if isinstance(reply, dict) else reply
         found = data.get("printers") if isinstance(data, dict) else data
         changed = False
+        versions = printer_versions()
         for p in found or []:
-            if isinstance(p, dict) and p.get("busy") and not _layer_pair(p):
+            if not isinstance(p, dict):
+                continue
+            if versions.get(p.get("name")) and not p.get("firmware_version"):
+                p["firmware_version"] = versions[p["name"]]
+                changed = True
+            if p.get("busy") and not _layer_pair(p):
                 pair = layer_table().get(p.get("name"))
                 if pair:
                     p["layer_current"], p["layer_total"] = pair
@@ -1066,6 +1072,76 @@ def reread_slots(printer, slots):
         except Exception:
             pass
     return results
+
+
+VERSIONS_TTL = 600        # seconds to reuse the printers' firmware versions
+VERSIONS = {"at": 0, "busy": False, "found": {}}
+
+
+def _read_versions():
+    """Ask Watchtower's live connection for every printer's status, which is the only
+    place it reports their firmware versions. Runs in the background."""
+    found = {}
+    try:
+        with CAM_LOCK:
+            opener = cam_opener()
+        base = root_url() + "/socket.io/?EIO=4&transport=polling"
+        hello = _sio(opener, base)
+        sid = json.loads(hello[hello.index("{"):].split("\x1e")[0])["sid"]
+        url = base + "&sid=" + urllib.parse.quote(sid)
+        try:
+            _sio(opener, url, b"40")
+            _sio(opener, url, b'42["get_all_printer_status"]')
+            end = time.time() + 8
+            while time.time() < end and not found:
+                try:
+                    text = _sio(opener, url, timeout=4)
+                except OSError:
+                    continue
+                for packet in text.split("\x1e"):
+                    if packet == "2":
+                        _sio(opener, url, b"3")
+                    elif packet.startswith("44"):
+                        end = 0
+                    elif packet.startswith("42"):
+                        try:
+                            event, body = json.loads(packet[2:])[:2]
+                        except (ValueError, TypeError):
+                            continue
+                        if event != "all_printer_status" or not isinstance(body, list):
+                            continue
+                        for p in body:
+                            if not isinstance(p, dict):
+                                continue
+                            name = p.get("printer_name") or p.get("name")
+                            version = str(p.get("firmware_version") or "").strip()
+                            if name and version and len(version) <= 24:
+                                found[str(name)] = version
+        finally:
+            try:
+                _sio(opener, url, b"41")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    with LOCK:
+        if found:
+            VERSIONS["found"] = found
+        # Nothing found: keep what we had and try again in a minute, not straight away.
+        VERSIONS.update(busy=False, at=time.time() if found else time.time() - VERSIONS_TTL + 60)
+
+
+def printer_versions(fresh=False):
+    """{printer name: firmware version}, as last read. Never waits: a stale or missing
+    reading starts a background read and the caller gets what is known so far."""
+    if not (all(cam_creds()) and root_url()):
+        return {}
+    with LOCK:
+        stale = time.time() - VERSIONS["at"] > (20 if fresh else VERSIONS_TTL)
+        if stale and not VERSIONS["busy"]:
+            VERSIONS["busy"] = True
+            threading.Thread(target=_read_versions, daemon=True).start()
+        return dict(VERSIONS["found"])
 
 
 def _printer_now(printer):
@@ -1729,6 +1805,7 @@ def fw_status():
     enabled = bool(all(cam_creds()) and root_url())
     targets = fw_targets() if enabled else {}
     printers, _err = printers_cached()
+    versions = printer_versions(fresh=True) if enabled else {}
     with FW_LOCK:
         jobs = {k: dict(v) for k, v in FW["jobs"].items()}
         uploading = FW["uploading"]
@@ -1749,6 +1826,7 @@ def fw_status():
         elif state in ("printing", "paused"):
             why = "Printing"
         rows.append({"name": name, "model": (t or {}).get("model", ""), "state": state,
+                     "version": versions.get(name, ""),
                      "ok": not why, "why": why, "job": jobs.get(name)})
     return {"enabled": enabled, "file": fw_file(), "uploading": uploading, "printers": rows}
 

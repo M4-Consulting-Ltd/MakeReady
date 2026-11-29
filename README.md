@@ -37,6 +37,7 @@ Add a Watchtower username and password in Settings and it also shows:
   what to load for the waiting jobs;
 - when Watchtower is sending a printer a job, with progress;
 - the layer a print is on, beside its percentage (`Printing 64% · Layer 127/312`);
+- each printer's firmware version, under its name and in the firmware dialog;
 - a **Not ready** button, to take a Set Ready back;
 - a **Waiting jobs** list under the printers: what each queued job needs and which
   printer could run it, or what would have to be loaded where. A job made from a shop
@@ -264,7 +265,8 @@ printers.
 1. Download the offline update for your printer model from the maker's site and upload it
    as it is: don't unzip or rename it. MakeReady keeps one file at a time, in a
    `firmware` folder beside `config.json`.
-2. Tick the printers and press **Send to selected printers**. Each one shows its progress,
+2. Tick the printers (each shows the firmware version it is running now) and press
+   **Send to selected printers**. Each one shows its progress,
    then **Copied** or the reason it failed. Printers that are printing or offline can't be
    chosen.
 3. On each printer's own screen, start the update (Settings, then Firmware) and leave the
