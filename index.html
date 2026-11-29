@@ -94,6 +94,29 @@
   dialog { width: min(440px, calc(100vw - 32px)); border: 1px solid var(--line);
            border-radius: 12px; background: var(--card); color: var(--text); padding: 20px; }
   dialog::backdrop { background: rgba(0, 0, 0, .5); }
+  /* Printer firmware dialog */
+  #fw { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow-y: auto; }
+  #fw h2 { margin: 0 0 12px; }
+  .fw-step { font-size: 14px; color: var(--muted); margin: 14px 0 8px; }
+  .fw-step b { color: var(--text); display: block; }
+  .fw-file { font-size: 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  .fw-file b { overflow-wrap: anywhere; }
+  .fw-pick { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .fw-pick input { flex: 1 1 200px; min-width: 0; font-size: 14px; color: var(--text); }
+  #fw-upbar { margin-top: 8px; }
+  .fw-list { border: 1px solid var(--line); border-radius: 8px; }
+  .fw-row { display: grid; grid-template-columns: auto 1fr auto; gap: 2px 10px; align-items: center;
+            padding: 8px 10px; font-size: 14px; border-top: 1px solid var(--line); margin: 0; font-weight: 400; }
+  .fw-row:first-child { border-top: 0; }
+  .fw-row.off { color: var(--muted); }
+  .fw-row input { width: 18px; height: 18px; margin: 0; }
+  .fw-row small { margin: 0; }
+  .fw-row .st { text-align: right; font-variant-numeric: tabular-nums; }
+  .fw-row .st.good { color: var(--green); } .fw-row .st.bad { color: var(--red); }
+  .fw-row .err { grid-column: 2 / -1; color: var(--red); font-size: 13px; }
+  .fw-all { display: flex; gap: 8px; align-items: center; padding: 8px 10px; font-size: 13px;
+            font-weight: 600; margin: 0; background: var(--bg); border-radius: 8px 8px 0 0; }
+  .fw-all input { width: 18px; height: 18px; margin: 0; }
   /* Settings: two columns on a wide screen, the whole screen on a phone. The buttons stay
      in view while the rest scrolls. */
   #settings { width: min(1000px, calc(100vw - 32px)); max-width: none;
@@ -291,6 +314,12 @@
           <small>Anyone who can reach this page will be able to use it.</small></span>
       </label>
     </fieldset>
+    <fieldset>
+      <legend>Printer firmware</legend>
+      <small style="margin:0 0 10px">Copy an offline firmware file to the SD cards of the printers
+        you choose. The update is then started on each printer's own screen.</small>
+      <button type="button" id="fw-open" class="plain">Send firmware to printers…</button>
+    </fieldset>
     </div>
     <div class="set-col">
     <fieldset>
@@ -336,6 +365,31 @@
       <button type="submit" class="plain primary">Save</button>
     </div>
   </form>
+</dialog>
+<dialog id="fw" aria-labelledby="fw-title">
+  <h2 id="fw-title">Send firmware to printers</h2>
+  <p id="fw-off" class="msg" hidden>This needs the Watchtower username and password in Settings:
+    the printers' addresses and access codes are read from Watchtower.</p>
+  <div id="fw-body">
+    <p class="fw-step"><b>1. The file</b> Download the offline update for your printer model from
+      the maker's site and upload it here as it is, without unzipping or renaming it.</p>
+    <div id="fw-file" class="fw-file"></div>
+    <div class="fw-pick">
+      <input id="fw-input" type="file" aria-label="Firmware file">
+      <button type="button" id="fw-upload" class="plain">Upload</button>
+    </div>
+    <div id="fw-upbar" class="recv" hidden><i></i></div>
+    <p class="fw-step"><b>2. The printers</b> Only choose printers of the model the file is for.
+      Printers that are printing can't be chosen.</p>
+    <div id="fw-list" class="fw-list"></div>
+    <p class="fw-step"><b>3. On each printer</b> Once the file is copied, start the update from
+      the printer's screen (Settings, then Firmware). Don't switch it off until it finishes.</p>
+  </div>
+  <div id="fw-error" class="msg" role="alert"></div>
+  <div class="actions">
+    <button type="button" id="fw-close" class="plain">Close</button>
+    <button type="button" id="fw-send" class="plain primary">Send to selected printers</button>
+  </div>
 </dialog>
 <dialog id="login" aria-labelledby="login-title">
   <form id="login-form">
@@ -1316,6 +1370,130 @@ $('settings-form').addEventListener('submit', async e => {
   } catch (err) {
     $('cfg-error').textContent = err instanceof TypeError ? "Can't reach the MakeReady server." : err.message;
   }
+});
+
+// ---- Printer firmware: upload one offline update file, copy it to chosen printers ----
+const fwDlg = $('fw');
+let fwTimer = null, fwPicked = new Set(), fwLast = null, fwUploading = false;
+const fwSize = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+function fwRender(d) {
+  fwLast = d;
+  $('fw-off').hidden = d.enabled;
+  $('fw-body').hidden = !d.enabled;
+  $('fw-send').hidden = !d.enabled;
+  if (!d.enabled) return;
+  const file = $('fw-file');
+  file.replaceChildren();
+  if (d.file) {
+    const rm = el('button', 'plain', 'Remove');
+    rm.type = 'button';
+    rm.addEventListener('click', async () => {
+      const r = await fetch('api/printer-firmware/remove', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      $('fw-error').textContent = r.ok ? '' : (await r.json().catch(() => ({}))).error || 'Could not remove the file.';
+      fwLoad();
+    });
+    file.append('Uploaded: ', el('b', '', d.file.name), ' (' + fwSize(d.file.size) + ')', rm);
+  } else {
+    file.append('No file uploaded yet.');
+  }
+  const list = $('fw-list');
+  list.replaceChildren();
+  const can = d.printers.filter(p => p.ok).map(p => p.name);
+  for (const n of [...fwPicked]) if (!can.includes(n)) fwPicked.delete(n);
+  if (can.length > 1) {
+    const all = el('label', 'fw-all'), box = el('input');
+    box.type = 'checkbox';
+    box.checked = can.every(n => fwPicked.has(n));
+    box.addEventListener('change', () => { fwPicked = new Set(box.checked ? can : []); fwRender(fwLast); });
+    all.append(box, 'All printers that can take it');
+    list.append(all);
+  }
+  for (const p of d.printers) {
+    const row = el('label', 'fw-row' + (p.ok ? '' : ' off')), box = el('input');
+    box.type = 'checkbox';
+    box.disabled = !p.ok;
+    box.checked = fwPicked.has(p.name);
+    box.addEventListener('change', () => { box.checked ? fwPicked.add(p.name) : fwPicked.delete(p.name); fwRender(fwLast); });
+    const name = el('span');
+    name.append(p.name);
+    if (p.model || p.why) name.append(el('small', '', [p.model, p.why].filter(Boolean).join(' · ')));
+    const j = p.job, st = el('span', 'st');
+    if (j) {
+      st.textContent = j.state === 'queued' ? 'Waiting…' : j.state === 'sending' ? 'Copying ' + (j.pct || 0) + '%'
+        : j.state === 'done' ? 'Copied' : 'Failed';
+      st.classList.toggle('good', j.state === 'done');
+      st.classList.toggle('bad', j.state === 'failed');
+    }
+    row.append(box, name, st);
+    if (j && j.state === 'failed' && j.error) row.append(el('span', 'err', j.error));
+    if (j && j.state === 'done' && j.note) row.append(el('small', 'err', j.note));
+    list.append(row);
+  }
+  if (!d.printers.length) list.append(el('p', 'fw-step', 'No printers.'));
+  const busy = d.printers.some(p => p.job && (p.job.state === 'queued' || p.job.state === 'sending'));
+  $('fw-send').disabled = !d.file || !fwPicked.size || fwUploading || d.uploading;
+  $('fw-upload').disabled = fwUploading || d.uploading || busy;
+}
+async function fwLoad() {
+  try {
+    const r = await fetch('api/printer-firmware', { cache: 'no-store' });
+    if (r.ok) fwRender(await r.json());
+  } catch (err) { /* try again on the next tick */ }
+}
+$('fw-open').addEventListener('click', () => {
+  $('fw-error').textContent = '';
+  fwPicked = new Set();
+  fwDlg.showModal();
+  fwLoad();
+  clearInterval(fwTimer);
+  fwTimer = setInterval(fwLoad, 1500);
+});
+$('fw-close').addEventListener('click', () => fwDlg.close());
+fwDlg.addEventListener('close', () => clearInterval(fwTimer));
+$('fw-upload').addEventListener('click', () => {
+  const f = $('fw-input').files[0], err = $('fw-error');
+  err.textContent = '';
+  if (!f) { err.textContent = 'Choose the firmware file first.'; return; }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+-]{0,150}$/.test(f.name)) {
+    err.textContent = 'Use the file exactly as downloaded: its name may only have letters, digits, dots, dashes and underscores.';
+    return;
+  }
+  // XMLHttpRequest, not fetch: it reports how much of the file has gone up.
+  const x = new XMLHttpRequest(), bar = $('fw-upbar');
+  fwUploading = true; bar.hidden = false; bar.firstElementChild.style.width = '0%';
+  if (fwLast) fwRender(fwLast);
+  x.open('POST', 'api/printer-firmware/upload?name=' + encodeURIComponent(f.name));
+  x.setRequestHeader('Content-Type', 'application/octet-stream');
+  x.upload.onprogress = e => { if (e.lengthComputable) bar.firstElementChild.style.width = (e.loaded * 100 / e.total) + '%'; };
+  x.onloadend = () => {
+    fwUploading = false; bar.hidden = true;
+    let body = {};
+    try { body = JSON.parse(x.responseText); } catch (e) { /* not JSON */ }
+    if (x.status === 401 && body.login) showLogin();
+    else if (x.status !== 200) err.textContent = body.error || "The upload didn't finish. Check the connection to the MakeReady server and try again.";
+    else $('fw-input').value = '';
+    fwLoad();
+  };
+  x.send(f);
+});
+$('fw-send').addEventListener('click', async () => {
+  const names = [...fwPicked], err = $('fw-error');
+  if (!names.length || !fwLast || !fwLast.file) return;
+  const yes = await ask('Copy this file to ' + names.length + (names.length === 1 ? ' printer?' : ' printers?'),
+    fwLast.file.name + ' will be copied to the SD card of ' + names.join(', ') +
+    '. Check it is the right file for these printers: MakeReady can\'t tell.', 'Copy the file', 'Cancel');
+  if (!yes) return;
+  err.textContent = '';
+  try {
+    const r = await fetch('api/printer-firmware/push', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ printers: names }) });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) err.textContent = body.error || 'Could not start the copy.';
+    else if (body.skipped && body.skipped.length) err.textContent = 'Skipped: ' + body.skipped.join(', ') + '.';
+    fwPicked = new Set();
+  } catch (ex) { err.textContent = "Can't reach the MakeReady server."; }
+  fwLoad();
 });
 
 // The server's version, at the foot of the page (only once logged in).
