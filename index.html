@@ -592,7 +592,8 @@ function render(printers) {
     const sending = c.el.classList.contains('sending');
     c.state = state;
     c.el.className = 'card ' + state + (sending ? ' sending' : '');
-    c.el.querySelector('.model').textContent = p.model || '';
+    c.el.querySelector('.model').textContent = [p.model, p.firmware_version ? 'Firmware ' + p.firmware_version : '']
+      .filter(Boolean).join(' · ');
     c.el.querySelector('.label').textContent = LABEL[state][0];
     // Large time left and finish time, as on the printer displays. A paused job has no
     // meaningful finish time, so it shows only what is left.
@@ -1417,7 +1418,8 @@ function fwRender(d) {
     box.addEventListener('change', () => { box.checked ? fwPicked.add(p.name) : fwPicked.delete(p.name); fwRender(fwLast); });
     const name = el('span');
     name.append(p.name);
-    if (p.model || p.why) name.append(el('small', '', [p.model, p.why].filter(Boolean).join(' · ')));
+    const about = [p.model, p.version ? 'firmware ' + p.version : '', p.why].filter(Boolean).join(' · ');
+    if (about) name.append(el('small', '', about));
     const j = p.job, st = el('span', 'st');
     if (j) {
       st.textContent = j.state === 'queued' ? 'Waiting…' : j.state === 'sending' ? 'Copying ' + (j.pct || 0) + '%'
