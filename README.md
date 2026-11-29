@@ -37,7 +37,8 @@ Add a Watchtower username and password in Settings and it also shows:
   what to load for the waiting jobs;
 - when Watchtower is sending a printer a job, with progress;
 - the layer a print is on, beside its percentage (`Printing 64% · Layer 127/312`);
-- each printer's firmware version, under its name and in the firmware dialog;
+- each printer's firmware version, under its name and in the firmware dialog, with a
+  note beside it when the maker has [released something newer](#printer-firmware);
 - a **Not ready** button, to take a Set Ready back;
 - a **Waiting jobs** list under the printers: what each queued job needs and which
   printer could run it, or what would have to be loaded where. A job made from a shop
@@ -271,6 +272,15 @@ printers.
    chosen.
 3. On each printer's own screen, start the update (Settings, then Firmware) and leave the
    printer switched on until it finishes.
+
+**Newer firmware.** Once a day MakeReady reads the newest released version for each
+printer model on the farm from the release-history pages of Bambu Lab's wiki. A printer
+running something older shows it beside its firmware version, on its card and in the
+dialog: `Firmware 01.08.00.00 01.10.00.00 available`. This needs the server to reach
+`wiki.bambulab.com`; nothing about your farm is sent, only the pages for your models are
+fetched. Set `PRINTER_FIRMWARE_CHECK` to `off` (environment variable or `config.json`)
+to turn it off. The newest release is not always one you want straight away: read the
+maker's notes before updating.
 
 What to know:
 
@@ -564,6 +574,8 @@ plate is waiting and the Set Ready button is live.
   printer. Where each printer model expects the file on its card (the top folder is
   used) and whether its file service accepts the copy still need confirming on real
   hardware. Try one printer first.
+- **Newer-firmware notes** depend on the layout of the maker's wiki pages. If those
+  change, the note simply stops appearing until MakeReady is updated.
 - **Snapshots, not video.**
 
 ## Licence
