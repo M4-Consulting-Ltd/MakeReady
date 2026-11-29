@@ -12,6 +12,9 @@ API key stays on this machine and the browser has no CORS or certificate problem
     POST /api/printers/{name}/stop       -> the same call with {"command": "cancel",
                                             "confirm": true}
 
+It can also copy an offline firmware file to printers' SD cards (see "Printer firmware"
+further down): that goes to the printers themselves over FTPS, not through Watchtower.
+
 The API calls are the same ones the ClearCue hardware button makes
 (https://github.com/ThePrintBench/ClearCue).
 
@@ -39,12 +42,15 @@ Python 3.8+, standard library only.
 Copyright (C) 2026 M4 Consulting Ltd. Licensed under the GNU GPL version 3; see LICENSE.
 """
 import base64
+import ftplib
 import hashlib
 import hmac
 import http.cookiejar
 import json
 import os
+import re
 import secrets
+import socket
 import ssl
 import subprocess
 import sys
@@ -1541,6 +1547,296 @@ def _fil_text(f):
     return " ".join(x for x in (f.get("name"), weight, kind) if x) or "Filament"
 
 
+# ---- Printer firmware: copy an offline update file to printers' SD cards ----------------
+#
+# Bambu printers serve their SD card over FTPS (implicit TLS, port 990, user "bblp", the
+# printer's access code as password). Watchtower already holds each printer's address and
+# access code, so they are read from its logged-in printer list and never leave this
+# server. Copying the file is all this does: the update itself is started on the printer.
+
+FW_DIR = os.path.join(os.path.dirname(CONFIG_PATH), "firmware")
+FW_MAX = 2 * 1024 ** 3            # largest file accepted
+FW_AT_ONCE = 3                    # printers copied to at the same time
+FW_PORT = int(os.environ.get("PRINTER_FTPS_PORT") or 990)    # the printers' FTPS port
+FW_LOCK = threading.Lock()
+FW = {"jobs": {}, "uploading": False, "targets": {}, "targets_at": 0}
+FW_SLOTS = threading.Semaphore(FW_AT_ONCE)
+FW_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,150}")
+
+
+class _PrinterFTP(ftplib.FTP_TLS):
+    """FTPS the way Bambu printers speak it: TLS from the first byte, and data connections
+    that must resume the control connection's TLS session."""
+
+    def connect(self, host="", port=FW_PORT, timeout=30, source_address=None):
+        self.host, self.port, self.timeout = host, port, timeout
+        raw = socket.create_connection((host, port), timeout)
+        self.af = raw.family
+        self.sock = self.context.wrap_socket(raw, server_hostname=host)
+        self.file = self.sock.makefile("r", encoding=self.encoding)
+        self.welcome = self.getresp()
+        return self.welcome
+
+    def ntransfercmd(self, cmd, rest=None):
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            conn = self.context.wrap_socket(conn, server_hostname=self.host,
+                                            session=self.sock.session)
+        return conn, size
+
+    def storbinary(self, cmd, fp, blocksize=65536, callback=None, rest=None):
+        self.voidcmd("TYPE I")
+        conn = self.transfercmd(cmd, rest)
+        try:
+            while True:
+                buf = fp.read(blocksize)
+                if not buf:
+                    break
+                conn.sendall(buf)
+                if callback:
+                    callback(buf)
+            # Say goodbye properly, so the printer sees the end of the file, but don't
+            # wait long for its answer: some printers never send one, and ftplib's own
+            # wait for it would hang.
+            conn.settimeout(5)
+            try:
+                conn.unwrap()
+            except (OSError, ValueError):
+                pass
+        finally:
+            conn.close()
+        return self.voidresp()
+
+
+def _fw_context():
+    # The printer's certificate is its own, signed by the maker for its serial number,
+    # not for its address: it can't be checked the usual way. The access code is what
+    # proves we are talking to the right printer.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def fw_file():
+    """The uploaded file, {"name", "size"}, or None. One file is kept at a time."""
+    try:
+        names = [n for n in os.listdir(FW_DIR) if not n.endswith(".part")]
+    except OSError:
+        return None
+    if not names:
+        return None
+    name = sorted(names)[0]
+    try:
+        return {"name": name, "size": os.path.getsize(os.path.join(FW_DIR, name))}
+    except OSError:
+        return None
+
+
+def fw_store(name, stream, length):
+    """(status, body): save an uploaded file, replacing any earlier one."""
+    if not FW_NAME.fullmatch(name or ""):
+        return 400, {"error": "Use the file exactly as downloaded: its name may only have "
+                              "letters, digits, dots, dashes and underscores."}
+    if length <= 0:
+        return 400, {"error": "The file is empty."}
+    if length > FW_MAX:
+        return 413, {"error": "That file is larger than %d GB." % (FW_MAX // 1024 ** 3)}
+    with FW_LOCK:
+        if FW["uploading"]:
+            return 409, {"error": "Another upload is in progress."}
+        if any(j["state"] in ("queued", "sending") for j in FW["jobs"].values()):
+            return 409, {"error": "Wait for the copies in progress to finish."}
+        FW["uploading"] = True
+    part = os.path.join(FW_DIR, name + ".part")
+    try:
+        os.makedirs(FW_DIR, exist_ok=True)
+        left = length
+        with open(part, "wb") as f:
+            while left:
+                buf = stream.read(min(left, 1 << 20))
+                if not buf:
+                    raise OSError("the upload stopped early")
+                f.write(buf)
+                left -= len(buf)
+        for old in os.listdir(FW_DIR):
+            if old != name + ".part":
+                os.remove(os.path.join(FW_DIR, old))
+        os.replace(part, os.path.join(FW_DIR, name))
+        with FW_LOCK:
+            FW["jobs"] = {}                      # results were about the previous file
+        return 200, {"ok": True, "file": fw_file()}
+    except OSError as e:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        return 500, {"error": "Couldn't save the file: %s." % (e.strerror or e)}
+    finally:
+        with FW_LOCK:
+            FW["uploading"] = False
+
+
+def fw_remove():
+    with FW_LOCK:
+        if any(j["state"] in ("queued", "sending") for j in FW["jobs"].values()):
+            return 409, {"error": "Wait for the copies in progress to finish."}
+        FW["jobs"] = {}
+    try:
+        for old in os.listdir(FW_DIR):
+            os.remove(os.path.join(FW_DIR, old))
+    except OSError:
+        pass
+    return 200, {"ok": True}
+
+
+def fw_targets():
+    """{printer name: {"host", "code", "model"}} from Watchtower's logged-in printer list.
+    The access codes stay in this process: nothing here is sent to the page."""
+    if not (all(cam_creds()) and root_url()):
+        return {}
+    now = time.time()
+    with FW_LOCK:
+        if FW["targets"] and now - FW["targets_at"] < 60:
+            return FW["targets"]
+    found = {}
+    try:
+        data = _unwrap(json.loads(cam_fetch("/api/printers")))
+        if isinstance(data, dict) and isinstance(data.get("printers"), (list, dict)):
+            data = data["printers"]
+        for p in (data.values() if isinstance(data, dict) else data or []):
+            if not isinstance(p, dict) or not p.get("name"):
+                continue
+            mqtt = p.get("mqtt_settings") if isinstance(p.get("mqtt_settings"), dict) else {}
+            cams = [c for c in p.get("cameras") or [] if isinstance(c, dict)]
+            kind = " ".join(str(p.get(k) or "") for k in ("make", "plugin", "type")).lower()
+            found[str(p["name"])] = {
+                "host": str(p.get("ip_address") or mqtt.get("broker") or "").strip(),
+                "code": str(mqtt.get("password")
+                            or next((c["access_code"] for c in cams if c.get("access_code")), "")
+                            or ""),
+                "model": str(p.get("model") or ""),
+                "bambu": "bambu" in kind or not kind.strip()}
+    except Exception:
+        pass
+    with FW_LOCK:
+        FW.update(targets=found, targets_at=time.time() if found else 0)
+    return found
+
+
+def fw_status():
+    """What the page's firmware dialog shows. No addresses or access codes."""
+    enabled = bool(all(cam_creds()) and root_url())
+    targets = fw_targets() if enabled else {}
+    printers, _err = printers_cached()
+    with FW_LOCK:
+        jobs = {k: dict(v) for k, v in FW["jobs"].items()}
+        uploading = FW["uploading"]
+    rows = []
+    for p in printers:
+        name = p["name"]
+        t = targets.get(name)
+        state = printer_state(p)
+        why = ""
+        if not t:
+            why = "Watchtower has no details for it"
+        elif not t["bambu"]:
+            why = "Not a Bambu printer"
+        elif not t["host"] or not t["code"]:
+            why = "No address or access code in Watchtower"
+        elif state == "offline":
+            why = "Offline"
+        elif state in ("printing", "paused"):
+            why = "Printing"
+        rows.append({"name": name, "model": (t or {}).get("model", ""), "state": state,
+                     "ok": not why, "why": why, "job": jobs.get(name)})
+    return {"enabled": enabled, "file": fw_file(), "uploading": uploading, "printers": rows}
+
+
+def _fw_job(name, **change):
+    with FW_LOCK:
+        if name in FW["jobs"]:
+            FW["jobs"][name].update(change, at=time.time())
+
+
+def fw_copy(name, target, path, filename, size):
+    """Worker: copy the file to one printer's SD card and record how it went."""
+    with FW_SLOTS:
+        _fw_job(name, state="sending", pct=0)
+        ftp = _PrinterFTP(context=_fw_context())
+        try:
+            ftp.connect(target["host"], FW_PORT, timeout=30)
+            ftp.login("bblp", target["code"])
+            ftp.prot_p()
+            sent = [0, -1]
+
+            def progress(buf):
+                sent[0] += len(buf)
+                pct = sent[0] * 100 // size
+                if pct != sent[1]:
+                    sent[1] = pct
+                    _fw_job(name, pct=pct)
+
+            with open(path, "rb") as f:
+                ftp.storbinary("STOR /" + filename, f, callback=progress)
+            note = ""
+            try:                                  # not every printer answers SIZE
+                if ftp.size("/" + filename) not in (None, size):
+                    raise OSError("the printer reports a different size for the copy")
+            except ftplib.Error:
+                note = "copied (the printer wouldn't confirm the size)"
+            _fw_job(name, state="done", pct=100, error="", note=note)
+        except ftplib.error_perm as e:
+            text = str(e)
+            _fw_job(name, state="failed", error=(
+                "The printer refused the access code." if text.startswith("530")
+                else "The printer refused the file: %s" % text[:120]))
+        except (OSError, EOFError, ftplib.Error) as e:
+            reason = getattr(e, "strerror", None) or str(e) or e.__class__.__name__
+            _fw_job(name, state="failed", error=(
+                "Couldn't reach the printer's file service (port %d): %s." % (FW_PORT, reason)
+                if isinstance(e, (ConnectionError, socket.timeout, socket.gaierror))
+                else "The copy failed: %s." % reason)[:200])
+        except Exception as e:
+            _fw_job(name, state="failed", error=("The copy failed: %s." % e)[:200])
+        finally:
+            try:
+                ftp.close()
+            except Exception:
+                pass
+
+
+def fw_push(names):
+    """(status, body): start copying the uploaded file to the named printers."""
+    got = fw_file()
+    if not got:
+        return 400, {"error": "Upload a firmware file first."}
+    with FW_LOCK:
+        if FW["uploading"]:
+            return 409, {"error": "Wait for the upload to finish."}
+    status = {r["name"]: r for r in fw_status()["printers"]}
+    targets = fw_targets()
+    started, skipped = [], []
+    for name in dict.fromkeys(str(n) for n in names or []):
+        row = status.get(name)
+        if not row or not row["ok"] or name not in targets:
+            skipped.append("%s (%s)" % (name, (row or {}).get("why") or "not found"))
+            continue
+        with FW_LOCK:
+            if (FW["jobs"].get(name) or {}).get("state") in ("queued", "sending"):
+                continue
+            FW["jobs"][name] = {"state": "queued", "pct": 0, "error": "", "note": "",
+                                "at": time.time()}
+        threading.Thread(target=fw_copy, daemon=True, args=(
+            name, targets[name], os.path.join(FW_DIR, got["name"]), got["name"], got["size"])
+        ).start()
+        started.append(name)
+    if not started:
+        return 400, {"error": "Nothing was sent. " + ("Skipped: " + ", ".join(skipped) + "."
+                                                       if skipped else "Choose a printer.")}
+    return 200, {"ok": True, "started": started, "skipped": skipped}
+
+
 def display_summary(name, max_jobs=8):
     """Everything a printer's display shows, already worded and trimmed for a small screen."""
     out = {"title": name, "state": "unknown", "status": "", "sub": "", "head": "", "good": False,
@@ -2050,6 +2346,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, json.dumps(out).encode())
         elif not self.authed():
             self.send(401, b'{"error":"Log in to use this page.","login":true}')
+        elif path == "/api/printer-firmware":
+            self.send(200, json.dumps(fw_status()).encode())
         elif path == "/api/displays":
             # fresh=1 (Settings just opened, or "Check now"): look for new firmware again,
             # but not more than twice a minute.
@@ -2089,6 +2387,24 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
             self.send(403, b'{"error":"Cross-origin request refused"}')
+            return
+        if self.path.split("?", 1)[0] == "/api/printer-firmware/upload":
+            # The one post that isn't JSON: the file itself, streamed straight to disk.
+            if not self.authed():
+                self.send(401, b'{"error":"Log in to use this page.","login":true}')
+                return
+            if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
+                self.send(415, b'{"error":"Content-Type must be application/octet-stream"}')
+                return
+            name = urllib.parse.parse_qs(self.path.partition("?")[2]).get("name", [""])[0]
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            status, out = fw_store(name, self.rfile, length)
+            if status != 200:
+                self.close_connection = True         # the rest of the body was not read
+            self.send(status, json.dumps(out).encode())
             return
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
             self.send(415, b'{"error":"Content-Type must be application/json"}')
@@ -2183,6 +2499,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.authed():
             self.send(401, b'{"error":"Log in to use this page.","login":true}')
+            return
+        if parts[:3] == ["", "api", "printer-firmware"] and len(parts) == 4:
+            try:
+                data = json.loads(raw or b"{}")
+            except ValueError:
+                data = {}
+            if parts[3] == "push":
+                status, out = fw_push(data.get("printers") if isinstance(data, dict) else None)
+            elif parts[3] == "remove":
+                status, out = fw_remove()
+            else:
+                status, out = 404, {"error": "Not found"}
+            self.send(status, json.dumps(out).encode())
             return
         if parts[:3] == ["", "api", "displays"]:
             try:

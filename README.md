@@ -62,6 +62,7 @@ with or endorsed by Watchtower.
 - [Quick start](#quick-start)
 - [Settings](#settings)
 - [Using the page](#using-the-page)
+- [Printer firmware](#printer-firmware)
 - [Printer displays](#printer-displays)
 - [Running it permanently](#running-it-permanently)
 - [Security](#security)
@@ -252,6 +253,34 @@ without git shows no version.
 Add the page to the home screen to open it like an app, full screen, with its own icon:
 in Safari use **Share → Add to Home Screen**; in Chrome use the menu's **Add to Home
 screen** (or **Install app**). Handy for a tablet on the wall.
+
+## Printer firmware
+
+**Settings → Printer firmware → Send firmware to printers** copies an offline firmware
+file to the SD cards of the printers you choose, so nobody has to carry a card from
+printer to printer. It needs the Watchtower username and password, and works with Bambu
+printers.
+
+1. Download the offline update for your printer model from the maker's site and upload it
+   as it is: don't unzip or rename it. MakeReady keeps one file at a time, in a
+   `firmware` folder beside `config.json`.
+2. Tick the printers and press **Send to selected printers**. Each one shows its progress,
+   then **Copied** or the reason it failed. Printers that are printing or offline can't be
+   chosen.
+3. On each printer's own screen, start the update (Settings, then Firmware) and leave the
+   printer switched on until it finishes.
+
+What to know:
+
+- **MakeReady only copies the file.** It can't start the update, and it can't tell which
+  model a file is for: choose only printers the file is meant for.
+- **How it reaches the printers:** over each printer's own file service (FTPS, port 990),
+  logging in with the printer's access code. The server running MakeReady has to be able
+  to reach the printers on that port. The addresses and access codes are read from
+  Watchtower when needed; they are not stored by MakeReady or sent to the browser.
+- **Offline updates need a recent firmware already on the printer** (see the maker's
+  notes for your model), and a card with room for the file.
+- **Not yet tried on a real printer:** see [Limitations](#limitations).
 
 ## Printer displays
 
@@ -462,6 +491,10 @@ run `docker build -t makeready .` in this folder.
   `set_ready`, `resume`, `pause` and `cancel`, taking a Set Ready back, re-reading the
   tags of empty AMS slots, and moving a waiting job to the top of the queue, and only
   at the Watchtower address in Settings.
+- **Printer access codes:** sending firmware reads each chosen printer's address and
+  access code from Watchtower and uses them only to copy the file to that printer. The
+  printer's certificate can't be checked against its address, so the access code is what
+  identifies it.
 - **Open without the password:** the home-screen icons and the page's name, and the
   calls made by displays, which carry their own tokens.
 - **Other websites can't drive it:** cross-origin requests are refused and the page
@@ -525,6 +558,10 @@ plate is waiting and the Set Ready button is live.
 - **Not ready** uses the message Watchtower's own page sends, not a documented command.
 - **Order numbers** in front of job names come from the job's linked order. That has
   been seen working on one install only, so they may not appear on every one.
+- **Sending printer firmware has only been tested against a stand-in**, not a real
+  printer. Where each printer model expects the file on its card (the top folder is
+  used) and whether its file service accepts the copy still need confirming on real
+  hardware. Try one printer first.
 - **Snapshots, not video.**
 
 ## Licence
