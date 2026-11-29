@@ -593,9 +593,9 @@ function render(printers) {
     const sending = c.el.classList.contains('sending');
     c.state = state;
     c.el.className = 'card ' + state + (sending ? ' sending' : '');
-    // Model and firmware; a newer release from the maker is called out beside it.
+    // Model; the firmware is only mentioned when the maker has released something newer.
     const mdl = c.el.querySelector('.model');
-    mdl.textContent = [p.model, p.firmware_version ? 'Firmware ' + p.firmware_version : '']
+    mdl.textContent = [p.model, p.firmware_latest ? 'Firmware ' + p.firmware_version : '']
       .filter(Boolean).join(' · ');
     if (p.firmware_latest) mdl.append(' ', el('b', 'newfw', p.firmware_latest + ' available'));
     c.el.querySelector('.label').textContent = LABEL[state][0];
