@@ -153,6 +153,9 @@ firmware carries a compressed copy of it; after editing the page, run
 - **Hold: Not ready:** an outlined button on a ready printer, until a job is sent to it.
   Hold it for most of a second to take a Set Ready back (needs the Watchtower login in the
   MakeReady page's Settings).
+- **AMS (tap):** a small button at the bottom right of an idle printer. It asks the printer
+  to re-read the filament in its empty AMS slots, as the page's re-read button does, and
+  says **wait** while that runs (about 15 seconds a slot). Needs the Watchtower login.
 
 ### Dimming
 
@@ -160,7 +163,8 @@ After five minutes without a touch the screen dims to a share of the brightness 
 the board's settings page: half, unless you choose otherwise. Whether displays dim, and
 how far, is set once for all of them on the MakeReady page, under **Settings → Printer
 displays → Settings for all displays**. Touch the screen anywhere to bring it back; that
-first touch only wakes the screen and doesn't press anything.
+first tap only wakes the screen and doesn't press anything. Holding a button still works
+straight away, without waking the screen first.
 
 ### The queue page
 

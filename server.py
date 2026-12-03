@@ -30,6 +30,8 @@ written into config.json by hand:
     WATCHTOWER_INSECURE  "1" to skip HTTPS certificate checks (not recommended)
     HOST                 address to listen on (default 127.0.0.1; 0.0.0.0 for the LAN)
     PORT                 port to listen on (default 8080)
+    PRINTER_FIRMWARE_CHECK  "off" to never look up the newest printer firmware (a daily
+                         read of the maker's public release-history pages)
     PAGE_PASSWORD        password for the page itself (can also be set in Settings, where
                          it is stored hashed); without one, anyone who can reach the
                          page can use it
@@ -75,7 +77,7 @@ def load_config():
             cfg = json.load(f)
     for key in ("WATCHTOWER_URL", "WATCHTOWER_API_KEY", "WATCHTOWER_CA",
                 "WATCHTOWER_INSECURE", "WATCHTOWER_USERNAME", "WATCHTOWER_PASSWORD",
-                "PAGE_PASSWORD", "HOST", "PORT"):
+                "PAGE_PASSWORD", "HOST", "PORT", "PRINTER_FIRMWARE_CHECK"):
         if os.environ.get(key):
             cfg[key] = os.environ[key]
     return cfg
@@ -637,12 +639,15 @@ def with_layers(body):
         data = reply.get("data", reply) if isinstance(reply, dict) else reply
         found = data.get("printers") if isinstance(data, dict) else data
         changed = False
-        versions = printer_versions()
+        firmware = printer_firmware()
         for p in found or []:
             if not isinstance(p, dict):
                 continue
-            if versions.get(p.get("name")) and not p.get("firmware_version"):
-                p["firmware_version"] = versions[p["name"]]
+            fw = firmware.get(p.get("name"))
+            if fw and not p.get("firmware_version"):
+                p["firmware_version"] = fw["version"]
+                if fw["update"]:
+                    p["firmware_latest"] = fw["latest"]
                 changed = True
             if p.get("busy") and not _layer_pair(p):
                 pair = layer_table().get(p.get("name"))
@@ -1142,6 +1147,113 @@ def printer_versions(fresh=False):
             VERSIONS["busy"] = True
             threading.Thread(target=_read_versions, daemon=True).start()
         return dict(VERSIONS["found"])
+
+
+# The newest firmware the maker has released, per printer family, read once a day from the
+# release-history pages of Bambu Lab's wiki (their download site turns away programs).
+# Only the pages for models on this farm are fetched, and nothing about the farm is sent.
+LATEST_PAGES = {
+    "p1": "p1/manual/p1p-firmware-release-history",
+    "x1": "x1/manual/X1-X1C-firmware-release-history",
+    "x1e": "x1/manual/X1E-firmware-release-history",
+    "a1": "a1/manual/a1-firmware-release-history",
+    "a1mini": "a1-mini/manual/a1-mini-firmware-release-history",
+    "p2s": "p2s/manual/p2s-firmware-release-history",
+    "h2d": "h2d/manual/h2d-firmware-release-history",
+    "h2s": "h2s/manual/h2s-firmware-release-history",
+    "h2c": "h2c/manual/h2c-firmware-release-history",
+    "x2d": "x2d/manual/x2d-firmware-release-history",
+}
+LATEST_URL = os.environ.get("PRINTER_FIRMWARE_PAGES") or "https://wiki.bambulab.com/en/"
+LATEST_TTL = 24 * 3600
+LATEST = {"at": 0, "busy": False, "found": {}, "checked": 0, "tried": 0}
+_VERSION = re.compile(r"\d\d\.\d\d\.\d\d\.\d\d")
+
+
+def model_family(model):
+    """'P1S' -> 'p1', 'X1 Carbon' -> 'x1', 'A1 mini' -> 'a1mini'; '' if not known."""
+    m = re.sub(r"[^a-z0-9]", "", str(model or "").lower()).replace("bambulab", "").replace("carbon", "c")
+    for prefix, family in (("p1", "p1"), ("x1e", "x1e"), ("x1", "x1"), ("a1m", "a1mini"),
+                           ("a1", "a1"), ("p2s", "p2s"), ("h2d", "h2d"), ("h2s", "h2s"),
+                           ("h2c", "h2c"), ("x2d", "x2d")):
+        if m.startswith(prefix):
+            return family
+    return ""
+
+
+def _version_key(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def newest_on_page(html):
+    """The highest printer firmware version among a release-history page's headings.
+    Headings about the AMS or a hub are skipped: those have their own numbering."""
+    best = ""
+    for m in re.finditer(r"<h[12][^>]*>(.*?)</h[12]>", html, re.S):
+        text = re.sub(r"<[^>]+>", "", m.group(1))
+        v = _VERSION.search(text)
+        if v and not re.search(r"AMS|hub", text[:v.start()], re.I):
+            if not best or _version_key(v.group(0)) > _version_key(best):
+                best = v.group(0)
+    return best
+
+
+def _read_latest(families):
+    found = {}
+    for family in families:
+        try:
+            req = urllib.request.Request(LATEST_URL + LATEST_PAGES[family],
+                                         headers={"User-Agent": "Mozilla/5.0 (MakeReady)"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                v = newest_on_page(r.read(2_000_000).decode("utf-8", "replace"))
+            if v:
+                found[family] = v
+        except Exception:
+            pass
+    with LOCK:
+        LATEST["found"].update(found)
+        # A day until the next look; an hour if any page couldn't be read.
+        ok = len(found) == len(families)
+        LATEST.update(busy=False, at=time.time() if ok else time.time() - LATEST_TTL + 3600)
+        if found:
+            LATEST["checked"] = time.time()
+
+
+def latest_versions(families):
+    """{family: newest version} as last read. Never waits; starts the daily read when due.
+    Set PRINTER_FIRMWARE_CHECK to "off" to never look."""
+    if str(CFG.get("PRINTER_FIRMWARE_CHECK", "")).strip().lower() in ("off", "0", "no", "false"):
+        return {}
+    families = sorted(f for f in set(families) if f in LATEST_PAGES)
+    with LOCK:
+        missing = [f for f in families if f not in LATEST["found"]]
+        due = time.time() - LATEST["at"] > LATEST_TTL
+        # A model that has just appeared on the farm is looked up without waiting a day,
+        # but not more than every five minutes.
+        if families and not LATEST["busy"] \
+                and (due or (missing and time.time() - LATEST["tried"] > 300)):
+            LATEST.update(busy=True, tried=time.time())
+            threading.Thread(target=_read_latest, daemon=True, args=(families,)).start()
+        return dict(LATEST["found"])
+
+
+def printer_firmware():
+    """{printer name: {"version", "latest", "update"}} for printers whose version is known.
+    'update' is true when the maker has released something newer for that model."""
+    versions = printer_versions()
+    if not versions:
+        return {}
+    family = {v["name"]: model_family(v["model"]) for v in printer_table().values()}
+    latest = latest_versions(family.get(n, "") for n in versions)
+    out = {}
+    for name, version in versions.items():
+        new = latest.get(family.get(name, ""), "")
+        try:
+            update = bool(new) and _version_key(new) > _version_key(version)
+        except ValueError:
+            update = False
+        out[name] = {"version": version, "latest": new, "update": update}
+    return out
 
 
 def _printer_now(printer):
@@ -1806,6 +1918,7 @@ def fw_status():
     targets = fw_targets() if enabled else {}
     printers, _err = printers_cached()
     versions = printer_versions(fresh=True) if enabled else {}
+    firmware = printer_firmware() if enabled else {}
     with FW_LOCK:
         jobs = {k: dict(v) for k, v in FW["jobs"].items()}
         uploading = FW["uploading"]
@@ -1827,8 +1940,13 @@ def fw_status():
             why = "Printing"
         rows.append({"name": name, "model": (t or {}).get("model", ""), "state": state,
                      "version": versions.get(name, ""),
+                     "latest": (firmware.get(name) or {}).get("latest", "")
+                               if (firmware.get(name) or {}).get("update") else "",
                      "ok": not why, "why": why, "job": jobs.get(name)})
-    return {"enabled": enabled, "file": fw_file(), "uploading": uploading, "printers": rows}
+    with LOCK:
+        checked = LATEST["checked"]
+    return {"enabled": enabled, "file": fw_file(), "uploading": uploading, "printers": rows,
+            "checked": int(checked)}
 
 
 def _fw_job(name, **change):
@@ -1924,6 +2042,7 @@ def display_summary(name, max_jobs=8):
            "bar": "",                                     # wording for the bar, when not printing
            "resume": False,                               # offer "Resume" (paused)
            "undo": False,                                 # offer "Not ready" (takes Set Ready back)
+           "reread": False, "rereading": False,           # offer "re-read the AMS"; one is running
            "queue": [], "more": 0,                        # second page: waiting jobs
            "jobs": [], "jmore": 0}                        # the same, longer, with each job's filaments
     printers, err = printers_cached()
@@ -2024,6 +2143,11 @@ def display_summary(name, max_jobs=8):
     # Ready with no job on its way yet: Set Ready can still be taken back.
     out["undo"] = bool(state == "ready" and not got and all(cam_creds()) and root_url())
     out["resume"] = state == "paused"
+    # Idle, with the Watchtower login: offer to re-read the AMS (as the page's button does).
+    with LOCK:
+        out["rereading"] = name in REREAD_BUSY
+    out["reread"] = bool(state in ("plate", "ready") and not got
+                         and all(cam_creds()) and root_url())
     # While the printer is busy the display shows nothing about waiting jobs: what to load
     # only matters once the print is done. (The web page still shows it on busy printers.)
     # The display's font only has plain ASCII: swap the common extras, drop the rest.
@@ -2565,6 +2689,20 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 PRINTERS["at"] = 0
             self.send(status, body or b"{}", retry_after=ra)
+            return
+        if parts == ["", "api", "display", "reread"]:
+            # From a printer display: re-read the filament in its own printer's empty AMS
+            # slots. That takes a while, so it runs on its own and the display is told at
+            # once; its next summaries say "rereading" until it is done.
+            name = display_printer(self.headers)
+            if name is None:
+                self.send(401, b'{"error":"Unknown display token"}')
+                return
+            with LOCK:
+                busy = name in REREAD_BUSY
+            if not busy:
+                threading.Thread(target=reread_filament, args=(name,), daemon=True).start()
+            self.send(200, b'{"ok":true}')
             return
         if parts == ["", "api", "display", "not-ready"]:
             # From a printer display: take Set Ready back, only for the token's own printer.

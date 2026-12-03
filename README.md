@@ -37,7 +37,8 @@ Add a Watchtower username and password in Settings and it also shows:
   what to load for the waiting jobs;
 - when Watchtower is sending a printer a job, with progress;
 - the layer a print is on, beside its percentage (`Printing 64% · Layer 127/312`);
-- each printer's firmware version, under its name and in the firmware dialog;
+- a note under a printer's name when the maker has [released newer
+  firmware](#printer-firmware) than it is running;
 - a **Not ready** button, to take a Set Ready back;
 - a **Waiting jobs** list under the printers: what each queued job needs and which
   printer could run it, or what would have to be loaded where. A job made from a shop
@@ -272,6 +273,16 @@ printers.
 3. On each printer's own screen, start the update (Settings, then Firmware) and leave the
    printer switched on until it finishes.
 
+**Newer firmware.** Once a day MakeReady reads the newest released version for each
+printer model on the farm from the release-history pages of Bambu Lab's wiki. A printer
+running something older says so under its name on its card:
+`Firmware 01.08.00.00 01.10.00.00 available`. A printer that is up to date shows nothing
+there; the dialog lists every printer's version. This needs the server to reach
+`wiki.bambulab.com`; nothing about your farm is sent, only the pages for your models are
+fetched. Set `PRINTER_FIRMWARE_CHECK` to `off` (environment variable or `config.json`)
+to turn it off. The newest release is not always one you want straight away: read the
+maker's notes before updating.
+
 What to know:
 
 - **MakeReady only copies the file.** It can't start the update, and it can't tell which
@@ -305,6 +316,8 @@ standing at the machine can see what it needs without opening the page.
 - **Set Ready:** a button on the screen, held for most of a second so a brush against it does
   nothing. Once the printer is ready the same button becomes **Not ready**, to take it
   back until a job is sent.
+- **Re-read the AMS:** a small **AMS** button beside it on an idle printer: one tap asks
+  the printer to re-read the filament in its empty slots, as the page's button does.
 - **Receiving a job:** the job's name and a bar that fills as Watchtower sends it.
 - **A job list:** swipe sideways, or tap the top bar, for the waiting jobs that could
   come to that printer, jobs for orders first and then in Watchtower's order, each
@@ -564,6 +577,8 @@ plate is waiting and the Set Ready button is live.
   printer. Where each printer model expects the file on its card (the top folder is
   used) and whether its file service accepts the copy still need confirming on real
   hardware. Try one printer first.
+- **Newer-firmware notes** depend on the layout of the maker's wiki pages. If those
+  change, the note simply stops appearing until MakeReady is updated.
 - **Snapshots, not video.**
 
 ## Licence
