@@ -1064,17 +1064,19 @@ binary_sensor:
       - if:
           condition:
             # On the printer page only: the same spot on the job page is "print this next".
+            # A hold counts even when the touch also woke a dimmed screen: holding is
+            # deliberate, and the button is still readable when dim. (A tap only wakes.)
             lambda: |-
               // Not when the finger is on the AMS button beside it.
               bool on_ams = id(g_reread) && id(g_state) != "printing" && id(g_touch_x) >= 252;
-              return id(g_page) == 0 && !on_ams && (!id(g_button).empty() || id(g_undo) || id(g_resume)) && !id(g_sending) && !id(g_wake);
+              return id(g_page) == 0 && !on_ams && (!id(g_button).empty() || id(g_undo) || id(g_resume)) && !id(g_sending);
           then:
             - script.execute: set_ready
       - if:
           condition:
             lambda: |-
               int s = id(g_q_sel);
-              return id(g_page) == 1 && s >= 0 && s < id(g_q_n) && id(g_q_id)[s] > 0 && !id(g_sending) && !id(g_wake);
+              return id(g_page) == 1 && s >= 0 && s < id(g_q_n) && id(g_q_id)[s] > 0 && !id(g_sending);
           then:
             - lambda: |-
                 id(g_next_job) = id(g_q_id)[id(g_q_sel)];
