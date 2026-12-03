@@ -2042,6 +2042,7 @@ def display_summary(name, max_jobs=8):
            "bar": "",                                     # wording for the bar, when not printing
            "resume": False,                               # offer "Resume" (paused)
            "undo": False,                                 # offer "Not ready" (takes Set Ready back)
+           "reread": False, "rereading": False,           # offer "re-read the AMS"; one is running
            "queue": [], "more": 0,                        # second page: waiting jobs
            "jobs": [], "jmore": 0}                        # the same, longer, with each job's filaments
     printers, err = printers_cached()
@@ -2142,6 +2143,11 @@ def display_summary(name, max_jobs=8):
     # Ready with no job on its way yet: Set Ready can still be taken back.
     out["undo"] = bool(state == "ready" and not got and all(cam_creds()) and root_url())
     out["resume"] = state == "paused"
+    # Idle, with the Watchtower login: offer to re-read the AMS (as the page's button does).
+    with LOCK:
+        out["rereading"] = name in REREAD_BUSY
+    out["reread"] = bool(state in ("plate", "ready") and not got
+                         and all(cam_creds()) and root_url())
     # While the printer is busy the display shows nothing about waiting jobs: what to load
     # only matters once the print is done. (The web page still shows it on busy printers.)
     # The display's font only has plain ASCII: swap the common extras, drop the rest.
@@ -2683,6 +2689,20 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 PRINTERS["at"] = 0
             self.send(status, body or b"{}", retry_after=ra)
+            return
+        if parts == ["", "api", "display", "reread"]:
+            # From a printer display: re-read the filament in its own printer's empty AMS
+            # slots. That takes a while, so it runs on its own and the display is told at
+            # once; its next summaries say "rereading" until it is done.
+            name = display_printer(self.headers)
+            if name is None:
+                self.send(401, b'{"error":"Unknown display token"}')
+                return
+            with LOCK:
+                busy = name in REREAD_BUSY
+            if not busy:
+                threading.Thread(target=reread_filament, args=(name,), daemon=True).start()
+            self.send(200, b'{"ok":true}')
             return
         if parts == ["", "api", "display", "not-ready"]:
             # From a printer display: take Set Ready back, only for the token's own printer.

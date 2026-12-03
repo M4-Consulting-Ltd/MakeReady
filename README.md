@@ -316,6 +316,8 @@ standing at the machine can see what it needs without opening the page.
 - **Set Ready:** a button on the screen, held for most of a second so a brush against it does
   nothing. Once the printer is ready the same button becomes **Not ready**, to take it
   back until a job is sent.
+- **Re-read the AMS:** a small **AMS** button beside it on an idle printer: one tap asks
+  the printer to re-read the filament in its empty slots, as the page's button does.
 - **Receiving a job:** the job's name and a bar that fills as Watchtower sends it.
 - **A job list:** swipe sideways, or tap the top bar, for the waiting jobs that could
   come to that printer, jobs for orders first and then in Watchtower's order, each

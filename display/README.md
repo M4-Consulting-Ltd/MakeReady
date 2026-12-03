@@ -153,6 +153,9 @@ firmware carries a compressed copy of it; after editing the page, run
 - **Hold: Not ready:** an outlined button on a ready printer, until a job is sent to it.
   Hold it for most of a second to take a Set Ready back (needs the Watchtower login in the
   MakeReady page's Settings).
+- **AMS (tap):** a small button at the bottom right of an idle printer. It asks the printer
+  to re-read the filament in its empty AMS slots, as the page's re-read button does, and
+  says **wait** while that runs (about 15 seconds a slot). Needs the Watchtower login.
 
 ### Dimming
 

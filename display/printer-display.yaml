@@ -286,6 +286,9 @@ globals:
   - {id: g_url_undo, type: std::string, initial_value: '""'}
   - {id: g_undo,     type: bool,        initial_value: "false"}  # offer "Not ready"
   - {id: g_url_resume, type: std::string, initial_value: '""'}
+  - {id: g_url_reread, type: std::string, initial_value: '""'}
+  - {id: g_reread,   type: bool,        initial_value: "false"}  # offer "re-read the AMS"
+  - {id: g_rereading, type: bool,       initial_value: "false"}  # a re-read is running
   - {id: g_resume,   type: bool,        initial_value: "false"}  # offer "Resume" (paused)
   - {id: g_push,     type: bool,        initial_value: "false"}  # the server asked us to update
   # Moving to a new server address sent from the MakeReady page: where we came from, when
@@ -382,6 +385,7 @@ script:
           id(g_url_post) = s + "/api/display/set-ready";
           id(g_url_undo) = s + "/api/display/not-ready";
           id(g_url_resume) = s + "/api/display/resume";
+          id(g_url_reread) = s + "/api/display/reread";
           id(g_auth) = "Bearer " + id(cfg_token).state;
           if (!wifi::global_wifi_component->is_connected()) id(g_setup) = 3;
           else if (s.empty() || id(cfg_token).state.empty()) id(g_setup) = 2;
@@ -435,6 +439,8 @@ script:
                           id(g_button) = root["button"] | "";
                           id(g_undo)   = root["undo"]   | false;
                           id(g_resume) = root["resume"] | false;
+                          id(g_reread) = root["reread"] | false;
+                          id(g_rereading) = root["rereading"] | false;
                           id(g_push)   = root["update"] | false;
                           // The MakeReady page can tell every display to call a new address
                           // (the server moved). Switch to it; the check that runs every
@@ -519,6 +525,21 @@ script:
                         id(g_ok) = false;
                         id(g_error) = "Can't reach server";
                     - component.update: screen
+
+  # Ask the server to re-read the filament in the printer's empty AMS slots.
+  - id: reread_ams
+    mode: single
+    then:
+      - globals.set: {id: g_rereading, value: "true"}
+      - component.update: screen
+      - http_request.post:
+          url: !lambda return id(g_url_reread).c_str();
+          request_headers:
+            Authorization: !lambda return id(g_auth).c_str();
+            Content-Type: application/json
+          body: "{}"
+      - delay: 1500ms
+      - script.execute: fetch
 
   - id: set_ready
     mode: single
@@ -882,7 +903,7 @@ display:
       bool resume = id(g_button).empty() && id(g_resume);                 // paused: offer to carry on
       bool undo = id(g_button).empty() && !resume && id(g_undo);          // ready: offer to take it back
       bool button = !id(g_button).empty() || undo || resume;
-      int bottom = (button || printing || bar) ? 182 : 236;
+      int bottom = (button || printing || bar || id(g_reread)) ? 182 : 236;
       for (int i = 0; advice && i < id(g_fil_n) && y + 20 <= bottom; i++) {
         uint32_t c = id(g_fil_c)[i];
         it.filled_circle(22, y + 10, 9, Color((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF));
@@ -895,16 +916,32 @@ display:
 
       // Bottom bar. Plate waiting: the Set Ready button (hold for a second).
       // Printing: the same bar as a progress bar, filled in green as the print goes on.
+      // An idle printer also gets a small button at the right that re-reads the AMS: a
+      // tap, not a hold. The main button gives up that much width.
+      bool reread = id(g_reread) && !printing && !bar && !resume;
+      int bw = reread ? 238 : 300, bx = 10 + bw / 2;
+      if (reread) {
+        bool busy = id(g_rereading);
+        it.filled_rectangle(256, 186, 54, 48, CARD);
+        it.rectangle(256, 186, 54, 48, busy ? CARD : MUTED);
+        Color ink = busy ? MUTED : TEXT;
+        // A circular arrow: a ring with a gap at the top right and an arrowhead there.
+        it.circle(283, 203, 9, ink);
+        it.circle(283, 203, 8, ink);
+        it.filled_rectangle(285, 191, 10, 9, CARD);
+        it.filled_triangle(284, 190, 284, 200, 291, 195, ink);
+        it.print(283, 224, id(f_small), ink, TextAlign::CENTER, busy ? "wait" : "AMS");
+      }
       if (button) {
-        bool held = id(btn_touch).state;
+        bool held = id(btn_touch).state && !(reread && id(g_touch_x) >= 252);
         if (undo) {
           // Quieter than Set Ready: an outline, so it doesn't read as the thing to press.
-          it.filled_rectangle(10, 186, 300, 48, id(g_sending) || held ? MUTED : CARD);
-          it.rectangle(10, 186, 300, 48, MUTED);
+          it.filled_rectangle(10, 186, bw, 48, id(g_sending) || held ? MUTED : CARD);
+          it.rectangle(10, 186, bw, 48, MUTED);
         } else {
-          it.filled_rectangle(10, 186, 300, 48, id(g_sending) ? MUTED : held ? GREEN : GO);
+          it.filled_rectangle(10, 186, bw, 48, id(g_sending) ? MUTED : held ? GREEN : GO);
         }
-        it.print(160, 210, id(f_big), Color(255, 255, 255), TextAlign::CENTER,
+        it.print(bx, 210, id(f_big), Color(255, 255, 255), TextAlign::CENTER,
                  id(g_sending) ? "Sending..." : held ? "Keep holding..."
                  : undo ? "Hold: Not ready" : resume ? "Hold: Resume print" : "Hold: Set Ready");
       } else if (printing || bar) {
@@ -964,6 +1001,12 @@ touchscreen:
           bool tap = abs(dx) < 20 && abs(dy) < 20;
           bool tap_bar = tap && id(g_sw_y0) < 40;
           if (id(g_setup) != 0 || !id(g_ok)) return;
+          // A tap on the AMS button (printer page, idle printer) re-reads the filament.
+          if (tap && id(g_page) == 0 && id(g_reread) && !id(g_rereading) && id(g_bar).empty()
+              && id(g_state) != "printing" && id(g_sw_x0) >= 252 && id(g_sw_y0) >= 182) {
+            id(reread_ams).execute();
+            return;
+          }
           if (swipe || tap_bar) {
             id(g_page) = id(g_page) == 0 ? 1 : 0;
             id(g_page_at) = millis();
@@ -1021,7 +1064,10 @@ binary_sensor:
       - if:
           condition:
             # On the printer page only: the same spot on the job page is "print this next".
-            lambda: return id(g_page) == 0 && (!id(g_button).empty() || id(g_undo) || id(g_resume)) && !id(g_sending) && !id(g_wake);
+            lambda: |-
+              // Not when the finger is on the AMS button beside it.
+              bool on_ams = id(g_reread) && id(g_state) != "printing" && id(g_touch_x) >= 252;
+              return id(g_page) == 0 && !on_ams && (!id(g_button).empty() || id(g_undo) || id(g_resume)) && !id(g_sending) && !id(g_wake);
           then:
             - script.execute: set_ready
       - if:
