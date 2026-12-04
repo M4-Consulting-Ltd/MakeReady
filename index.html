@@ -453,29 +453,48 @@ function layout() {
   const height = window.innerHeight - grid.offsetTop - 24    // room below the header...
                - (queueEl.hidden ? 0 : queueEl.offsetHeight); // ...and above the queue
   const fit = Math.max(1, Math.floor((width + GAP) / (CARD_MIN + GAP)));
-  // Card height = camera picture (scales with width) + everything else (fixed).
-  let hasCam = false, chrome = 0;
-  for (const c of cards.values()) {
-    const cam = c.el.querySelector('.cam');
-    hasCam = hasCam || !cam.hidden;
-    chrome = Math.max(chrome, c.el.offsetHeight - (cam.hidden ? 0 : cam.offsetHeight));
-  }
-  chrome = chrome || 190;
+  const apply = (cols, w) => {
+    grid.style.setProperty('--cols', cols);
+    grid.style.setProperty('--cardw', w + 'px');
+  };
+  // Tallest card as laid out right now, and how much of it is not the camera picture.
+  const measure = () => {
+    let tall = 0, chrome = 0;
+    for (const c of cards.values()) {
+      const cam = c.el.querySelector('.cam');
+      tall = Math.max(tall, c.el.offsetHeight);
+      chrome = Math.max(chrome, c.el.offsetHeight - (cam.hidden ? 0 : cam.offsetHeight));
+    }
+    return { tall, chrome: chrome || 190 };
+  };
+  let hasCam = false;
+  for (const c of cards.values()) hasCam = hasCam || !c.el.querySelector('.cam').hidden;
+  // Each arrangement is tried for real and measured, starting from its widest cards: a
+  // narrower card wraps its text and grows taller, so its height can't be worked out from
+  // however the cards happen to be laid out now. (Doing that made the page flip between
+  // two layouts on every refresh at some window sizes.)
   let best = null;
   for (let rows = 1; hasCam && rows <= n; rows++) {
     const cols = Math.ceil(n / rows);
     if (cols > fit) continue;
     const byWidth = Math.min(CARD_MAX, (width - (cols - 1) * GAP) / cols);
     const rowHeight = (height - (rows - 1) * GAP) / rows;
-    const byHeight = (rowHeight - chrome - 10) / CAM_ASPECT;      // 10: gap under the picture
-    const w = Math.floor(Math.min(byWidth, byHeight));
     // Don't shrink cards below 60% of the width they could have just to avoid scrolling.
-    if (w >= CARD_MIN && w >= 0.6 * byWidth && (!best || w > best.w)) best = { cols, w };
+    const least = Math.max(CARD_MIN, 0.6 * byWidth);
+    let w = Math.floor(byWidth), fits = false;
+    for (let tries = 0; tries < 6 && w >= least; tries++) {
+      apply(cols, w);
+      const m = measure();
+      if (m.tall <= rowHeight) { fits = true; break; }
+      // Too tall: the width whose picture would leave room for the rest, or a step less.
+      const next = Math.floor((rowHeight - m.chrome - 10) / CAM_ASPECT);  // 10: gap under the picture
+      w = Math.min(next, w - 8);
+    }
+    if (fits && (!best || w > best.w)) best = { cols, w };
   }
   // Scrolling needed, or no pictures to enlarge (plain cards stay compact).
   if (!best) best = { cols: Math.ceil(n / Math.ceil(n / fit)), w: hasCam ? CARD_MAX : 380 };
-  grid.style.setProperty('--cols', best.cols);
-  grid.style.setProperty('--cardw', best.w + 'px');
+  apply(best.cols, best.w);
 }
 new ResizeObserver(layout).observe(grid);
 window.addEventListener('resize', layout);
