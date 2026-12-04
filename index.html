@@ -598,7 +598,7 @@ function render(printers) {
     const mdl = c.el.querySelector('.model');
     mdl.textContent = [p.model, p.firmware_latest ? 'Firmware ' + p.firmware_version : '']
       .filter(Boolean).join(' · ');
-    if (p.firmware_latest) mdl.append(' ', fwLink(p.firmware_latest));
+    if (p.firmware_latest) mdl.append(' ', fwLink(p.firmware_latest, p.firmware_link));
     c.el.querySelector('.label').textContent = LABEL[state][0];
     // Large time left and finish time, as on the printer displays. A paused job has no
     // meaningful finish time, so it shows only what is left.
@@ -890,13 +890,12 @@ document.addEventListener('pointerover', e => {
 window.addEventListener('scroll', hideTip, { passive: true });
 window.addEventListener('resize', hideTip);
 
-// "x available", as a link to the maker's download page for the firmware file. (That
-// page checks for a browser, so MakeReady can't fetch the file itself.)
-const FW_DOWNLOAD = 'https://bambulab.com/en/support/firmware-download/all';
-function fwLink(version) {
+// "x available", as a link to where the maker offers that firmware for download.
+function fwLink(version, url) {
+  if (!/^https:\/\//.test(url || '')) return el('b', 'newfw', version + ' available');
   const a = el('a', 'newfw', version + ' available');
-  a.href = FW_DOWNLOAD; a.target = '_blank'; a.rel = 'noopener noreferrer';
-  a.title = 'Download it from Bambu Lab';
+  a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  a.title = 'Download it from the maker';
   a.addEventListener('click', e => e.stopPropagation());
   return a;
 }
@@ -952,7 +951,8 @@ function renderCardFilament(name, c) {
     loaded.setAttribute('aria-label', 'Loaded: ' + (slots.map(filamentTitle).join('; ') || 'nothing'));
     // Not printing: someone may be swapping spools, so offer to re-read what is loaded
     // straight away instead of waiting for the next automatic refresh.
-    if (c.state !== 'printing' && c.state !== 'paused') {
+    // (Only where it can be done: Bambu's AMS. Other makers' printers report their own.)
+    if (c.state !== 'printing' && c.state !== 'paused' && !(q.no_reread || []).includes(name)) {
       const btn = el('button', 'reload');
       btn.type = 'button';
       btn.setAttribute('aria-label', 'Re-read filament on ' + name);
@@ -1436,7 +1436,7 @@ function fwRender(d) {
     const about = [p.model, p.version ? 'firmware ' + p.version : '', p.why].filter(Boolean).join(' · ');
     if (about || p.latest) {
       const sm = el('small', '', about);
-      if (p.latest) sm.append(about ? ' · ' : '', fwLink(p.latest));
+      if (p.latest) sm.append(about ? ' · ' : '', fwLink(p.latest, p.link));
       name.append(sm);
     }
     const j = p.job, st = el('span', 'st');

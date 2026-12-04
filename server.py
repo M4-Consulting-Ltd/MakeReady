@@ -31,7 +31,7 @@ written into config.json by hand:
     HOST                 address to listen on (default 127.0.0.1; 0.0.0.0 for the LAN)
     PORT                 port to listen on (default 8080)
     PRINTER_FIRMWARE_CHECK  "off" to never look up the newest printer firmware (a daily
-                         read of the maker's public release-history pages)
+                         read of the makers' public release notes or GitHub releases)
     PAGE_PASSWORD        password for the page itself (can also be set in Settings, where
                          it is stored hashed); without one, anyone who can reach the
                          page can use it
@@ -548,7 +548,8 @@ def color_distance(a, b):
 
 
 def printer_table():
-    """{printer id: {"name", "model"}} from the private printer list (shape not documented)."""
+    """{printer id: {"name", "model", "make"}} from the private printer list (shape not
+    documented). "make" is the maker and plugin as one lower-case string; "" if not given."""
     now = time.time()
     with CAM_LOCK:
         if CAM["names"] is not None and now - CAM["names_at"] < NAMES_TTL:
@@ -567,12 +568,25 @@ def printer_table():
             model = next((p[k] for k in ("normalized_printer_model", "model", "printer_model")
                           if p.get(k)), "")
             if pid and name:
-                table[str(pid)] = {"name": str(name), "model": str(model)}
+                table[str(pid)] = {"name": str(name), "model": str(model),
+                                   "make": " ".join(str(p.get(k) or "") for k in
+                                                    ("make", "plugin", "type")).lower().strip()}
     except Exception:
         pass
     with CAM_LOCK:
         CAM.update(names=table, names_at=time.time() if table else 0)
     return table
+
+
+def is_bambu(make):
+    """Whether a printer's maker string means Bambu Lab. One with no maker given counts:
+    Bambu printers were all MakeReady knew at first."""
+    return "bambu" in (make or "") or not (make or "").strip()
+
+
+def printer_make(name):
+    """The maker string of the named printer, or "" if not known."""
+    return next((v.get("make", "") for v in printer_table().values() if v["name"] == name), "")
 
 
 LAYERS_TTL = 10      # seconds to reuse the layer counts
@@ -648,6 +662,7 @@ def with_layers(body):
                 p["firmware_version"] = fw["version"]
                 if fw["update"]:
                     p["firmware_latest"] = fw["latest"]
+                    p["firmware_link"] = fw["link"]
                 changed = True
             if p.get("busy") and not _layer_pair(p):
                 pair = layer_table().get(p.get("name"))
@@ -889,12 +904,28 @@ def _grams_left(a):
     return round(left) if isinstance(left, (int, float)) and left > 0 else None
 
 
+def _slot_label(a, bambu):
+    """What to call a filament slot: "AMS 2" on a Bambu printer; on another maker's, the
+    name of its own filament system if Watchtower gives one ("CFS 2"), else "Slot 2"."""
+    kind = str(a.get("slot_type") or "").strip()
+    n = (a.get("slot_index") or 0) + 1
+    if kind.lower() == "external":
+        return "External"
+    if kind.lower() == "ams":
+        return ("AMS %d" if bambu else "Slot %d") % n
+    return "%s %d" % (kind.upper() if len(kind) <= 4 else kind.capitalize(), n) if kind else "Slot %d" % n
+
+
 def build_queue(queue, assignments, table):
     """Combine Watchtower's queue and filament assignments into what the page shows."""
     loaded, models = {}, {}
+    no_reread = []
     for pid, entry in (assignments.get("printers") or {}).items():
         info = table.get(str(pid)) or {"name": "Printer %s" % str(pid)[:8], "model": ""}
         models[info["name"]] = info["model"]
+        bambu = is_bambu(info.get("make"))
+        if not bambu:
+            no_reread.append(info["name"])
         slots = []
         # The slot feeding the printer right now, if Watchtower says which.
         using = (entry or {}).get("active_source")
@@ -907,7 +938,7 @@ def build_queue(queue, assignments, table):
                 "active": bool(using and (using.get("source_type") == "ams") == ams
                                and (using.get("system_index") or 0) == (a.get("system_index") or 0)
                                and using["slot_index"] == (a.get("slot_index") or 0)),
-                "slot": ("AMS %d" % ((a.get("slot_index") or 0) + 1)) if ams else "External",
+                "slot": _slot_label(a, bambu),
                 "order": (0 if ams else 1, a.get("system_index") or 0, a.get("slot_index") or 0),
                 "type": str(a["material_type"]).upper(),
                 "variant": str(a.get("variant") or ""),
@@ -997,7 +1028,8 @@ def build_queue(queue, assignments, table):
     # Watchtower's own order.
     jobs.sort(key=lambda x: (not x["for_order"], not (x["best"] and not x["printer"]),
                              x["order"], x["created"]))
-    return {"jobs": jobs, "loaded": loaded, "needs": needs}
+    # no_reread: printers whose filament can't be re-read from here (not Bambu's AMS).
+    return {"jobs": jobs, "loaded": loaded, "needs": needs, "no_reread": sorted(no_reread)}
 
 
 # ---- Re-read filament tags --------------------------------------------------------------
@@ -1149,70 +1181,158 @@ def printer_versions(fresh=False):
         return dict(VERSIONS["found"])
 
 
-# The newest firmware the maker has released, per printer family, read once a day from the
-# release-history pages of Bambu Lab's wiki (their download site turns away programs).
-# Only the pages for models on this farm are fetched, and nothing about the farm is sent.
-LATEST_PAGES = {
-    "p1": "p1/manual/p1p-firmware-release-history",
-    "x1": "x1/manual/X1-X1C-firmware-release-history",
-    "x1e": "x1/manual/X1E-firmware-release-history",
-    "a1": "a1/manual/a1-firmware-release-history",
-    "a1mini": "a1-mini/manual/a1-mini-firmware-release-history",
-    "p2s": "p2s/manual/p2s-firmware-release-history",
-    "h2d": "h2d/manual/h2d-firmware-release-history",
-    "h2s": "h2s/manual/h2s-firmware-release-history",
-    "h2c": "h2c/manual/h2c-firmware-release-history",
-    "x2d": "x2d/manual/x2d-firmware-release-history",
+# The newest firmware each maker has released, read once a day from a place a program can
+# read: a maker's wiki page of release notes, or its releases on GitHub. Only the sources
+# for models on this farm are fetched, and nothing about the farm is sent.
+#
+# Each source: "page" (a web page whose headings or text carry version numbers) or "repo"
+# (GitHub releases), and "link", where a person downloads the file. Makers with no source
+# a program can read (their sites turn programs away, or mix firmware with other software)
+# are simply absent: their printers show their version in the dialog and no note.
+BAMBU_WIKI = os.environ.get("PRINTER_FIRMWARE_PAGES") or "https://wiki.bambulab.com/en/"
+BAMBU_LINK = "https://bambulab.com/en/support/firmware-download/all"
+GITHUB_API = os.environ.get("PRINTER_FIRMWARE_GITHUB") or "https://api.github.com"
+SNAPMAKER_U1 = "https://wiki.snapmaker.com/en/snapmaker_u1/firmware/release_notes"
+FW_SOURCES = {
+    "prusa": {"repo": "prusa3d/Prusa-Firmware-Buddy"},     # MK4/MK3.9/MK3.5, XL, MINI, CORE One
+    "prusa-mk3": {"repo": "prusa3d/Prusa-Firmware"},       # MK3/MK3S/MK2.5, 8-bit boards
+    "qidi-plus4": {"repo": "QIDITECH/QIDI_PLUS4"},
+    "qidi-q1": {"repo": "QIDITECH/QIDI_Q1_Pro"},
+    "qidi-plus3": {"repo": "QIDITECH/QIDI_PLUS3"},
+    "qidi-max3": {"repo": "QIDITECH/QIDI_MAX3"},
+    "snapmaker-u1": {"page": SNAPMAKER_U1, "text": True, "link": SNAPMAKER_U1},
 }
-LATEST_URL = os.environ.get("PRINTER_FIRMWARE_PAGES") or "https://wiki.bambulab.com/en/"
+for _family, _path in (("p1", "p1/manual/p1p-firmware-release-history"),
+                       ("x1", "x1/manual/X1-X1C-firmware-release-history"),
+                       ("x1e", "x1/manual/X1E-firmware-release-history"),
+                       ("a1", "a1/manual/a1-firmware-release-history"),
+                       ("a1mini", "a1-mini/manual/a1-mini-firmware-release-history"),
+                       ("p2s", "p2s/manual/p2s-firmware-release-history"),
+                       ("h2d", "h2d/manual/h2d-firmware-release-history"),
+                       ("h2s", "h2s/manual/h2s-firmware-release-history"),
+                       ("h2c", "h2c/manual/h2c-firmware-release-history"),
+                       ("x2d", "x2d/manual/x2d-firmware-release-history")):
+    FW_SOURCES[_family] = {"page": BAMBU_WIKI + _path, "link": BAMBU_LINK}
 LATEST_TTL = 24 * 3600
 LATEST = {"at": 0, "busy": False, "found": {}, "checked": 0, "tried": 0}
-_VERSION = re.compile(r"\d\d\.\d\d\.\d\d\.\d\d")
+_VERSION = re.compile(r"\d+(?:\.\d+){1,3}")
+# By maker, then the start of the model name (letters and digits only) -> source.
+_FAMILIES = (
+    ("prusa", (("mk4", "prusa"), ("mk39", "prusa"), ("mk35", "prusa"), ("xl", "prusa"),
+               ("mini", "prusa"), ("coreone", "prusa"), ("core1", "prusa"),
+               ("mk3", "prusa-mk3"), ("mk25", "prusa-mk3"), ("i3mk3", "prusa-mk3"))),
+    ("qidi", (("plus4", "qidi-plus4"), ("xplus4", "qidi-plus4"), ("q1", "qidi-q1"),
+              ("plus3", "qidi-plus3"), ("xplus3", "qidi-plus3"),
+              ("max3", "qidi-max3"), ("xmax3", "qidi-max3"))),
+    ("snapmaker", (("u1", "snapmaker-u1"),)),
+    ("bambu", (("p1", "p1"), ("x1e", "x1e"), ("x1", "x1"), ("a1m", "a1mini"), ("a1", "a1"),
+               ("p2s", "p2s"), ("h2d", "h2d"), ("h2s", "h2s"), ("h2c", "h2c"), ("x2d", "x2d"))),
+)
 
 
-def model_family(model):
-    """'P1S' -> 'p1', 'X1 Carbon' -> 'x1', 'A1 mini' -> 'a1mini'; '' if not known."""
-    m = re.sub(r"[^a-z0-9]", "", str(model or "").lower()).replace("bambulab", "").replace("carbon", "c")
-    for prefix, family in (("p1", "p1"), ("x1e", "x1e"), ("x1", "x1"), ("a1m", "a1mini"),
-                           ("a1", "a1"), ("p2s", "p2s"), ("h2d", "h2d"), ("h2s", "h2s"),
-                           ("h2c", "h2c"), ("x2d", "x2d")):
-        if m.startswith(prefix):
-            return family
+def model_family(model, make=""):
+    """The firmware source for a printer: ('P1S', 'bambu') -> 'p1', ('MK4S', 'prusa') ->
+    'prusa', ('A1 mini', '') -> 'a1mini'; '' if there is none. A printer with no maker
+    given is taken for a Bambu one."""
+    make = str(make or "").lower()
+    m = re.sub(r"[^a-z0-9]", "", str(model or "").lower()).replace("carbon", "c")
+    for maker, prefixes in _FAMILIES:
+        if maker in make or (maker == "bambu" and is_bambu(make)):
+            for word in ("original", "bambulab", "qiditech", maker):
+                if m.startswith(word):
+                    m = m[len(word):]
+            return next((family for prefix, family in prefixes if m.startswith(prefix)), "")
     return ""
 
 
 def _version_key(v):
-    return tuple(int(x) for x in v.split("."))
+    """'01.08.00.00' -> (1, 8, 0, 0); '6.2.6+8948' or 'V4.4.24' -> (6, 2, 6) / (4, 4, 24).
+    Raises ValueError when there is no version number in it."""
+    m = _VERSION.search(str(v or ""))
+    if not m:
+        raise ValueError("no version in %r" % (v,))
+    return tuple(int(x) for x in m.group(0).split("."))
 
 
-def newest_on_page(html):
-    """The highest printer firmware version among a release-history page's headings.
-    Headings about the AMS or a hub are skipped: those have their own numbering."""
+def _newer(a, b):
+    """Whether version a is newer than b, comparing as many parts as both have."""
+    try:
+        x, y = _version_key(a), _version_key(b)
+    except ValueError:
+        return False
+    n = min(len(x), len(y))
+    return x[:n] > y[:n]
+
+
+def newest_on_page(html, text=False):
+    """The highest printer firmware version on a release-notes page: among its headings,
+    or (text=True) anywhere in its words. Headings about the AMS or a hub are skipped:
+    those have their own numbering. Betas and release candidates are skipped too."""
     best = ""
-    for m in re.finditer(r"<h[12][^>]*>(.*?)</h[12]>", html, re.S):
-        text = re.sub(r"<[^>]+>", "", m.group(1))
-        v = _VERSION.search(text)
-        if v and not re.search(r"AMS|hub", text[:v.start()], re.I):
-            if not best or _version_key(v.group(0)) > _version_key(best):
-                best = v.group(0)
+    if text:
+        words = re.sub(r"<(script|style)\b.*?</\1>|<[^>]+>", " ", html, flags=re.S | re.I)
+        found = [(m.group(1), words[m.end():m.end() + 12])
+                 for m in re.finditer(r"\b[Vv](\d+\.\d+\.\d+(?:\.\d+)?)", words)]
+    else:
+        found = []
+        for m in re.finditer(r"<h[12][^>]*>(.*?)</h[12]>", html, re.S):
+            head = re.sub(r"<[^>]+>", "", m.group(1))
+            v = _VERSION.search(head)
+            if v and v.group(0).count(".") >= 2 \
+                    and not re.search(r"AMS|hub", head[:v.start()], re.I):
+                found.append((v.group(0), head[v.end():]))
+    for version, after in found:
+        if re.match(r"\s*[-(]?\s*(beta|alpha|rc)", after, re.I):
+            continue
+        if not best or _version_key(version) > _version_key(best):
+            best = version
     return best
+
+
+def _fetch(url, limit=3_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (MakeReady)",
+                                               "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return r.read(limit).decode("utf-8", "replace")
+
+
+def newest_release(repo):
+    """(version, link) of a GitHub repository's newest full release: the tag's version
+    number and the release's page. Drafts, pre-releases and tags that say alpha, beta or
+    RC are passed over."""
+    best, link = "", ""
+    for r in json.loads(_fetch("%s/repos/%s/releases?per_page=30" % (GITHUB_API, repo))):
+        tag = str(r.get("tag_name") or "")
+        if r.get("draft") or r.get("prerelease") or re.search(r"alpha|beta|rc\d*\b", tag, re.I):
+            continue
+        # The version is what follows a "v" if there is one ("Q1_Pro_V4.4.24").
+        m = re.search(r"[vV](\d+(?:\.\d+)+)", tag) or re.search(r"\d+(?:\.\d+)+", tag)
+        if not m:
+            continue
+        version = m.group(1) if m.lastindex else m.group(0)
+        if not best or _version_key(version) > _version_key(best):
+            best = version
+            link = str(r.get("html_url") or "https://github.com/%s/releases" % repo)
+    return best, link
 
 
 def _read_latest(families):
     found = {}
     for family in families:
+        src = FW_SOURCES[family]
         try:
-            req = urllib.request.Request(LATEST_URL + LATEST_PAGES[family],
-                                         headers={"User-Agent": "Mozilla/5.0 (MakeReady)"})
-            with urllib.request.urlopen(req, timeout=20) as r:
-                v = newest_on_page(r.read(2_000_000).decode("utf-8", "replace"))
-            if v:
-                found[family] = v
+            if src.get("repo"):
+                version, link = newest_release(src["repo"])
+            else:
+                version = newest_on_page(_fetch(src["page"]), text=bool(src.get("text")))
+                link = src.get("link") or src["page"]
+            if version:
+                found[family] = {"version": version, "link": link}
         except Exception:
             pass
     with LOCK:
         LATEST["found"].update(found)
-        # A day until the next look; an hour if any page couldn't be read.
+        # A day until the next look; an hour if any source couldn't be read.
         ok = len(found) == len(families)
         LATEST.update(busy=False, at=time.time() if ok else time.time() - LATEST_TTL + 3600)
         if found:
@@ -1220,11 +1340,11 @@ def _read_latest(families):
 
 
 def latest_versions(families):
-    """{family: newest version} as last read. Never waits; starts the daily read when due.
-    Set PRINTER_FIRMWARE_CHECK to "off" to never look."""
+    """{family: {"version", "link"}} as last read. Never waits; starts the daily read when
+    due. Set PRINTER_FIRMWARE_CHECK to "off" to never look."""
     if str(CFG.get("PRINTER_FIRMWARE_CHECK", "")).strip().lower() in ("off", "0", "no", "false"):
         return {}
-    families = sorted(f for f in set(families) if f in LATEST_PAGES)
+    families = sorted(f for f in set(families) if f in FW_SOURCES)
     with LOCK:
         missing = [f for f in families if f not in LATEST["found"]]
         due = time.time() - LATEST["at"] > LATEST_TTL
@@ -1234,25 +1354,24 @@ def latest_versions(families):
                 and (due or (missing and time.time() - LATEST["tried"] > 300)):
             LATEST.update(busy=True, tried=time.time())
             threading.Thread(target=_read_latest, daemon=True, args=(families,)).start()
-        return dict(LATEST["found"])
+        return {k: dict(v) for k, v in LATEST["found"].items()}
 
 
 def printer_firmware():
-    """{printer name: {"version", "latest", "update"}} for printers whose version is known.
-    'update' is true when the maker has released something newer for that model."""
+    """{printer name: {"version", "latest", "update", "link"}} for printers whose version
+    is known. 'update' is true when the maker has released something newer for that model;
+    'link' is where to download it."""
     versions = printer_versions()
     if not versions:
         return {}
-    family = {v["name"]: model_family(v["model"]) for v in printer_table().values()}
+    family = {v["name"]: model_family(v["model"], v.get("make")) for v in printer_table().values()}
     latest = latest_versions(family.get(n, "") for n in versions)
     out = {}
     for name, version in versions.items():
-        new = latest.get(family.get(name, ""), "")
-        try:
-            update = bool(new) and _version_key(new) > _version_key(version)
-        except ValueError:
-            update = False
-        out[name] = {"version": version, "latest": new, "update": update}
+        new = latest.get(family.get(name, "")) or {}
+        out[name] = {"version": version, "latest": new.get("version", ""),
+                     "link": new.get("link", ""),
+                     "update": _newer(new.get("version", ""), version)}
     return out
 
 
@@ -1327,6 +1446,9 @@ def reread_filament(printer):
     """(status, body) for POST /api/printers/{name}/reread-filament."""
     if not (all(cam_creds()) and root_url()):
         return 400, {"error": "Re-reading filament needs the Watchtower login in Settings."}
+    if not is_bambu(printer_make(printer)):
+        return 409, {"error": "Re-reading filament tags is only possible on Bambu printers; "
+                              "%s reports its filament to Watchtower itself." % printer}
     # Never while printing: check with the public API first.
     status, body, _ = upstream("GET", "/printers/" + urllib.parse.quote(printer, safe=""))
     try:
@@ -1931,7 +2053,7 @@ def fw_status():
         if not t:
             why = "Watchtower has no details for it"
         elif not t["bambu"]:
-            why = "Not a Bambu printer"
+            why = "Files can only be sent to Bambu printers"
         elif not t["host"] or not t["code"]:
             why = "No address or access code in Watchtower"
         elif state == "offline":
@@ -1942,6 +2064,7 @@ def fw_status():
                      "version": versions.get(name, ""),
                      "latest": (firmware.get(name) or {}).get("latest", "")
                                if (firmware.get(name) or {}).get("update") else "",
+                     "link": (firmware.get(name) or {}).get("link", ""),
                      "ok": not why, "why": why, "job": jobs.get(name)})
     with LOCK:
         checked = LATEST["checked"]
@@ -2147,7 +2270,7 @@ def display_summary(name, max_jobs=8):
     with LOCK:
         out["rereading"] = name in REREAD_BUSY
     out["reread"] = bool(state in ("plate", "ready") and not got
-                         and all(cam_creds()) and root_url())
+                         and all(cam_creds()) and root_url() and is_bambu(printer_make(name)))
     # While the printer is busy the display shows nothing about waiting jobs: what to load
     # only matters once the print is done. (The web page still shows it on busy printers.)
     # The display's font only has plain ASCII: swap the common extras, drop the rest.
