@@ -277,7 +277,8 @@ printers.
 printer model on the farm from the release-history pages of Bambu Lab's wiki. A printer
 running something older says so under its name on its card:
 `Firmware 01.08.00.00 01.10.00.00 available`. A printer that is up to date shows nothing
-there; the dialog lists every printer's version. This needs the server to reach
+there; the dialog lists every printer's version. The note is a link to Bambu Lab's
+firmware download page, where you fetch the file to upload here. This needs the server to reach
 `wiki.bambulab.com`; nothing about your farm is sent, only the pages for your models are
 fetched. Set `PRINTER_FIRMWARE_CHECK` to `off` (environment variable or `config.json`)
 to turn it off. The newest release is not always one you want straight away: read the
