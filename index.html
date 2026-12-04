@@ -58,6 +58,7 @@
   .name { font-weight: 600; overflow-wrap: anywhere; }
   .model { color: var(--muted); font-size: 13px; }
   .newfw { color: var(--amber); font-weight: 600; white-space: nowrap; }
+  a.newfw { text-decoration: underline; }
   .model:empty, .eta:empty, .msg:empty { display: none; }
   .status { display: flex; align-items: center; gap: 8px; font-size: 14px; }
   /* Time left and finish time, large enough to read from across the room. */
@@ -597,7 +598,7 @@ function render(printers) {
     const mdl = c.el.querySelector('.model');
     mdl.textContent = [p.model, p.firmware_latest ? 'Firmware ' + p.firmware_version : '']
       .filter(Boolean).join(' · ');
-    if (p.firmware_latest) mdl.append(' ', el('b', 'newfw', p.firmware_latest + ' available'));
+    if (p.firmware_latest) mdl.append(' ', fwLink(p.firmware_latest));
     c.el.querySelector('.label').textContent = LABEL[state][0];
     // Large time left and finish time, as on the printer displays. A paused job has no
     // meaningful finish time, so it shows only what is left.
@@ -889,6 +890,16 @@ document.addEventListener('pointerover', e => {
 window.addEventListener('scroll', hideTip, { passive: true });
 window.addEventListener('resize', hideTip);
 
+// "x available", as a link to the maker's download page for the firmware file. (That
+// page checks for a browser, so MakeReady can't fetch the file itself.)
+const FW_DOWNLOAD = 'https://bambulab.com/en/support/firmware-download/all';
+function fwLink(version) {
+  const a = el('a', 'newfw', version + ' available');
+  a.href = FW_DOWNLOAD; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  a.title = 'Download it from Bambu Lab';
+  a.addEventListener('click', e => e.stopPropagation());
+  return a;
+}
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -1425,7 +1436,7 @@ function fwRender(d) {
     const about = [p.model, p.version ? 'firmware ' + p.version : '', p.why].filter(Boolean).join(' · ');
     if (about || p.latest) {
       const sm = el('small', '', about);
-      if (p.latest) sm.append(about ? ' · ' : '', el('b', 'newfw', p.latest + ' available'));
+      if (p.latest) sm.append(about ? ' · ' : '', fwLink(p.latest));
       name.append(sm);
     }
     const j = p.job, st = el('span', 'st');
