@@ -187,7 +187,7 @@ With the Watchtower login set:
   printing, a small button beside the swatches asks the printer to **re-read the tags**
   of the AMS slots Watchtower shows as empty, for when you have put a spool in during a
   print and it hasn't been picked up. Each slot takes several seconds, and the swatches
-  update as it is read. Slots that already have a reading are left alone. Only Bambu
+  update as it is read. Slots that already have a reading are left alone. The button is on Bambu printers only, and only Bambu
   spools with a tag can be read this way. Below the swatches is advice about the queue:
   - *Idle printer* (plate waiting, or ready): either **Set Ready can pick up a waiting
     job**, naming the job highest in Watchtower's queue that its loaded filament can
@@ -274,15 +274,26 @@ printers.
    printer switched on until it finishes.
 
 **Newer firmware.** Once a day MakeReady reads the newest released version for each
-printer model on the farm from the release-history pages of Bambu Lab's wiki. A printer
-running something older says so under its name on its card:
+printer model on the farm from a place the maker publishes it. A printer running
+something older says so under its name on its card:
 `Firmware 01.08.00.00 01.10.00.00 available`. A printer that is up to date shows nothing
-there; the dialog lists every printer's version. The note is a link to Bambu Lab's
-firmware download page, where you fetch the file to upload here. This needs the server to reach
-`wiki.bambulab.com`; nothing about your farm is sent, only the pages for your models are
-fetched. Set `PRINTER_FIRMWARE_CHECK` to `off` (environment variable or `config.json`)
-to turn it off. The newest release is not always one you want straight away: read the
-maker's notes before updating.
+there; the dialog lists every printer's version. The note is a link to where that maker
+offers the download.
+
+| Maker | Models | Version read from | The link goes to |
+| --- | --- | --- | --- |
+| Bambu Lab | P1, X1, X1E, A1, A1 mini, P2S, H2D, H2S, H2C, X2D | the release-history pages of `wiki.bambulab.com` | Bambu's firmware download page |
+| Prusa | MK4/MK3.9/MK3.5 (and S), XL, MINI, CORE One; MK3/MK2.5 | releases on GitHub (`api.github.com`) | that release's page, with the files |
+| Qidi | Plus4, Q1 Pro, X-Plus 3, X-Max 3 | releases on GitHub | that release's page |
+| Snapmaker | U1 | the release notes on `wiki.snapmaker.com` | those release notes |
+
+Creality, Elegoo, Anycubic and other makers' printers show their installed version in
+the dialog but no note: their sites either turn programs away or mix firmware with
+other software, so there is nothing reliable to read. Betas and release candidates are
+passed over. The server must be able to reach the sites above; nothing about your farm
+is sent, only the sources for your models are fetched. Set `PRINTER_FIRMWARE_CHECK` to
+`off` (environment variable or `config.json`) to turn it off. The newest release is not
+always one you want straight away: read the maker's notes before updating.
 
 What to know:
 
@@ -578,8 +589,16 @@ plate is waiting and the Set Ready button is live.
   printer. Where each printer model expects the file on its card (the top folder is
   used) and whether its file service accepts the copy still need confirming on real
   hardware. Try one printer first.
-- **Newer-firmware notes** depend on the layout of the maker's wiki pages. If those
-  change, the note simply stops appearing until MakeReady is updated.
+- **Newer-firmware notes** depend on the layout of the makers' pages and release names.
+  If those change, the note simply stops appearing until MakeReady is updated. Only the
+  Bambu ones have been seen working on a real farm; the Prusa, Qidi and Snapmaker ones
+  were built without such a printer to try, so how Watchtower names their models may
+  need adjusting.
+- **Other makers' printers** get everything Watchtower's API offers for any printer:
+  status, Set Ready, loaded filament, the queue, displays. Two things are Bambu-only:
+  re-reading filament tags (the button is left off other printers) and sending a
+  firmware file to the printer. Slots are named after the printer's own filament
+  system where Watchtower gives one ("CFS 2"), otherwise "Slot 2".
 - **Snapshots, not video.**
 
 ## Licence
