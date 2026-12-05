@@ -287,6 +287,13 @@ globals:
   - {id: g_undo,     type: bool,        initial_value: "false"}  # offer "Not ready"
   - {id: g_url_resume, type: std::string, initial_value: '""'}
   - {id: g_url_reread, type: std::string, initial_value: '""'}
+  - {id: g_url_thumb, type: std::string, initial_value: '""'}
+  # The picture of what is printing: 96 x 96 pixels, 16 bits each, fetched when the server
+  # says there is a new one. g_thumb_want is the id the server offers ("" = none),
+  # g_thumb_id the one held in g_thumb.
+  - {id: g_thumb_want, type: std::string, initial_value: '""'}
+  - {id: g_thumb_id,   type: std::string, initial_value: '""'}
+  - {id: g_thumb,      type: "std::vector<uint16_t>"}
   - {id: g_reread,   type: bool,        initial_value: "false"}  # offer "re-read the AMS"
   - {id: g_rereading, type: bool,       initial_value: "false"}  # a re-read is running
   - {id: g_resume,   type: bool,        initial_value: "false"}  # offer "Resume" (paused)
@@ -386,6 +393,7 @@ script:
           id(g_url_undo) = s + "/api/display/not-ready";
           id(g_url_resume) = s + "/api/display/resume";
           id(g_url_reread) = s + "/api/display/reread";
+          id(g_url_thumb) = s + "/api/display/thumb";
           id(g_auth) = "Bearer " + id(cfg_token).state;
           if (!wifi::global_wifi_component->is_connected()) id(g_setup) = 3;
           else if (s.empty() || id(cfg_token).state.empty()) id(g_setup) = 2;
@@ -431,6 +439,7 @@ script:
                           id(g_done)   = root["done"]   | "";
                           id(g_pct)    = root["pct"]    | -1;
                           id(g_layer)  = root["layer"]  | "";
+                          id(g_thumb_want) = root["thumb"] | "";
                           id(g_bar)    = root["bar"]    | "";
                           id(g_head)   = root["head"]   | "";
                           id(g_good)   = root["good"]   | false;
@@ -518,6 +527,13 @@ script:
                           if (id(fw_update).state == update::UPDATE_STATE_AVAILABLE) id(fw_update).perform(false);
                           else id(fw_update).check();
                         }
+                        // The print's picture: drop it when there is none, fetch a new one.
+                        if (parsed && id(g_thumb_want).empty() && !id(g_thumb_id).empty()) {
+                          id(g_thumb_id) = "";
+                          std::vector<uint16_t>().swap(id(g_thumb));     // give the memory back
+                        }
+                        if (parsed && !id(g_thumb_want).empty() && id(g_thumb_want) != id(g_thumb_id))
+                          id(fetch_thumb).execute();
                     - component.update: screen
                 on_error:
                   then:
@@ -525,6 +541,43 @@ script:
                         id(g_ok) = false;
                         id(g_error) = "Can't reach server";
                     - component.update: screen
+
+  # Fetch the picture of what is printing: base64 text of 96 x 96 pixels, two bytes each.
+  - id: fetch_thumb
+    mode: single
+    then:
+      - http_request.get:
+          url: !lambda return id(g_url_thumb).c_str();
+          request_headers:
+            Authorization: !lambda return id(g_auth).c_str();
+          capture_response: true
+          max_response_buffer_size: 25600
+          on_response:
+            then:
+              - lambda: |-
+                  const size_t px = 96 * 96;
+                  if (response->status_code != 200 || body.size() < px * 2 * 4 / 3) return;
+                  std::vector<uint16_t> out;
+                  out.reserve(px);
+                  uint32_t acc = 0;
+                  int bits = 0, have = 0;
+                  uint8_t hi = 0;
+                  for (char c : body) {
+                    int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26
+                          : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+                    if (v < 0) continue;                       // padding, line ends
+                    acc = (acc << 6) | v;
+                    bits += 6;
+                    if (bits < 8) continue;
+                    bits -= 8;
+                    uint8_t byte = (acc >> bits) & 0xFF;
+                    if (have++ % 2 == 0) hi = byte;
+                    else if (out.size() < px) out.push_back((hi << 8) | byte);
+                  }
+                  if (out.size() != px) return;
+                  id(g_thumb).swap(out);
+                  id(g_thumb_id) = id(g_thumb_want);
+              - component.update: screen
 
   # Ask the server to re-read the filament in the printer's empty AMS slots.
   - id: reread_ams
@@ -855,6 +908,17 @@ display:
         return;
       }
 
+      // The picture of what is printing, at the right of the screen, if there is one.
+      auto thumb = [&](int x0, int y0) {
+        if (id(g_thumb_id).empty() || id(g_thumb).size() != 96 * 96) return;
+        const uint16_t *px = id(g_thumb).data();
+        for (int y = 0; y < 96; y++)
+          for (int x = 0; x < 96; x++) {
+            uint16_t v = *px++;
+            it.draw_pixel_at(x0 + x, y0 + y, Color(((v >> 11) & 31) * 255 / 31, ((v >> 5) & 63) * 255 / 63, (v & 31) * 255 / 31));
+          }
+      };
+
       // Header: printer name, with a dot in the state colour.
       const std::string &st = id(g_state);
       Color dot = st == "ready" ? GREEN : st == "offline" ? AMBER : st == "unknown" ? MUTED : RED;
@@ -875,12 +939,14 @@ display:
         it.print(12, 62, id(f_huge), TEXT, id(g_left).c_str());
         it.print(12, 112, id(f_small), MUTED, "Estimated completion");
         it.print(12, 128, id(f_huge), TEXT, id(g_done).c_str());
+        thumb(212, 62);
       } else if (st == "paused" && !advice && !id(g_left).empty()) {
         // Paused: say so, and keep the time left large. There is no finish time to show,
         // since nobody knows when it will be resumed.
         it.print(12, 46, id(f_text), AMBER, fit(id(g_status), id(f_text), 296).c_str());
         it.print(12, 78, id(f_small), MUTED, "Time left once resumed");
         it.print(12, 94, id(f_huge), TEXT, id(g_left).c_str());
+        thumb(212, 78);
       } else if (printing) {
         // Printing, with filament to load for a waiting job: times on one line, then advice.
         it.print(12, 46, id(f_text), TEXT, fit(id(g_sub).empty() ? id(g_status) : id(g_sub), id(f_text), 296).c_str());

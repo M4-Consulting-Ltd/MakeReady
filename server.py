@@ -621,7 +621,7 @@ def layer_table():
             return {}
         if now - CAM["layers_at"] < LAYERS_TTL:
             return CAM["layers"]
-    table = {}
+    table, files = {}, {}
     try:
         data = _unwrap(json.loads(cam_fetch("/api/printers")))
         if isinstance(data, dict) and isinstance(data.get("printers"), (list, dict)):
@@ -633,11 +633,172 @@ def layer_table():
             pair = _layer_pair(p)
             if name and pair:
                 table[str(name)] = pair
+            tel = p.get("telemetry") if isinstance(p.get("telemetry"), dict) else {}
+            if name and tel.get("gcode_filename"):
+                files[str(name)] = str(tel["gcode_filename"])
     except Exception:
         pass
     with CAM_LOCK:
-        CAM.update(layers=table, layers_at=time.time())
+        CAM.update(layers=table, layers_at=time.time(), files=files)
     return table
+
+
+# A small picture of what is printing, for the printer displays. Watchtower's own page
+# gets it by asking for the thumbnail of the file on the printer and collecting it a
+# moment later; this does the same, then shrinks the 512 px picture to one a display can
+# hold and draw: THUMB_PX square, 16 bits a pixel, flattened onto the screen's background.
+THUMB_PX = 96
+THUMB_BG = (17, 19, 23)          # the displays' background colour
+THUMBS = {}                      # printer -> {"file", "id", "data", "busy", "tried"}
+
+
+def png_pixels(data):
+    """(width, height, rows) of a PNG, each row a bytes of RGBA. Plain 8-bit PNGs only
+    (grey, RGB, palette, with or without alpha; not interlaced), which is what slicers
+    write. Raises ValueError otherwise."""
+    import struct, zlib
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, idat, palette, trns, head = 8, [], b"", b"", None
+    while pos + 8 <= len(data):
+        size, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + size]
+        pos += 12 + size
+        if kind == b"IHDR":
+            head = struct.unpack(">IIBBBBB", body)
+        elif kind == b"PLTE":
+            palette = body
+        elif kind == b"tRNS":
+            trns = body
+        elif kind == b"IDAT":
+            idat.append(body)
+        elif kind == b"IEND":
+            break
+    if not head:
+        raise ValueError("no header")
+    w, h, depth, colour, _c, _f, interlace = head
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(colour)
+    if depth != 8 or interlace or not bpp or not 0 < w <= 4096 or not 0 < h <= 4096:
+        raise ValueError("unsupported PNG")
+    raw = zlib.decompress(b"".join(idat))
+    stride = w * bpp
+    if len(raw) < (stride + 1) * h:
+        raise ValueError("short PNG")
+    rows, prev = [], bytearray(stride)
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if f == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 255
+        elif f == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif f == 3:
+            for i in range(stride):
+                line[i] = (line[i] + (((line[i - bpp] if i >= bpp else 0) + prev[i]) >> 1)) & 255
+        elif f == 4:
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        prev = line
+        if colour == 6:
+            rows.append(bytes(line))
+        else:
+            out = bytearray(w * 4)
+            for x in range(w):
+                if colour == 2:
+                    out[x * 4:x * 4 + 4] = bytes(line[x * 3:x * 3 + 3]) + b"\xff"
+                elif colour == 0:
+                    out[x * 4:x * 4 + 4] = bytes((line[x],) * 3) + b"\xff"
+                elif colour == 4:
+                    out[x * 4:x * 4 + 4] = bytes((line[x * 2],) * 3 + (line[x * 2 + 1],))
+                else:
+                    i = line[x]
+                    out[x * 4:x * 4 + 4] = (palette[i * 3:i * 3 + 3] or b"\0\0\0") + \
+                        bytes((trns[i] if i < len(trns) else 255,))
+            rows.append(bytes(out))
+    return w, h, rows
+
+
+def thumb_565(png, px=THUMB_PX, bg=THUMB_BG):
+    """A PNG shrunk to fit a px-square, centred, see-through parts filled with bg, as
+    px*px big-endian RGB565 pixels."""
+    w, h, rows = png_pixels(png)
+    scale = max(w, h) / px
+    ow, oh = max(1, round(w / scale)), max(1, round(h / scale))
+    bg565 = ((bg[0] >> 3) << 11) | ((bg[1] >> 2) << 5) | (bg[2] >> 3)
+    out = bytearray(bg565.to_bytes(2, "big") * (px * px))
+    ox, oy = (px - ow) // 2, (px - oh) // 2
+    for y in range(oh):
+        y0, y1 = int(y * scale), max(int(y * scale) + 1, min(h, int((y + 1) * scale)))
+        for x in range(ow):
+            x0, x1 = int(x * scale), max(int(x * scale) + 1, min(w, int((x + 1) * scale)))
+            r = g = b = n = 0
+            for yy in range(y0, y1):                 # average the block, weighing in alpha
+                row = rows[yy]
+                for xx in range(x0, x1):
+                    a = row[xx * 4 + 3]
+                    r += row[xx * 4] * a + bg[0] * (255 - a)
+                    g += row[xx * 4 + 1] * a + bg[1] * (255 - a)
+                    b += row[xx * 4 + 2] * a + bg[2] * (255 - a)
+                    n += 255
+            v = ((r // n >> 3) << 11) | ((g // n >> 2) << 5) | (b // n >> 3)
+            i = ((oy + y) * px + ox + x) * 2
+            out[i], out[i + 1] = v >> 8, v & 255
+    return bytes(out)
+
+
+def _read_thumb(printer, filename):
+    data = b""
+    try:
+        path = "/api/printer_thumbnail/" + urllib.parse.quote(printer, safe="")
+        job = (watchtower_post(path, {"thumbnail_url": "db:" + filename, "active_print": True,
+                                      "job_identity": filename + "#" + filename})
+               .get("data") or {}).get("job_id")
+        for _ in range(15):                          # usually ready within a second or two
+            if not job:
+                break
+            time.sleep(1.5)
+            got = _unwrap(json.loads(cam_fetch(
+                path + "/status/" + urllib.parse.quote(str(job), safe="")))) or {}
+            if got.get("status") == "complete":
+                text = str(got.get("thumbnail_data") or "")
+                data = thumb_565(base64.b64decode(text.split(",", 1)[-1]))
+                break
+            if got.get("status") not in ("processing", "pending", "queued"):
+                break
+    except Exception:
+        pass
+    with LOCK:
+        t = THUMBS.get(printer)
+        if t and t["file"] == filename:
+            t["busy"] = False
+            if data:
+                t.update(data=data, id=hashlib.sha1(data).hexdigest()[:10])
+
+
+def printer_thumb(printer):
+    """{"id", "data"} for the picture of what the named printer is printing; id is "" until
+    there is one. Never waits: the picture is fetched on the side when the file changes,
+    and tried again every two minutes for as long as there is none."""
+    layer_table()                                    # keeps CAM["files"] fresh
+    with CAM_LOCK:
+        filename = (CAM.get("files") or {}).get(printer, "")
+    with LOCK:
+        t = THUMBS.get(printer)
+        if not filename:
+            THUMBS.pop(printer, None)
+            return {"id": "", "data": b""}
+        if not t or t["file"] != filename:
+            t = THUMBS[printer] = {"file": filename, "id": "", "data": b"", "busy": False, "tried": 0}
+        if not t["data"] and not t["busy"] and time.time() - t["tried"] > 120:
+            t.update(busy=True, tried=time.time())
+            threading.Thread(target=_read_thumb, daemon=True, args=(printer, filename)).start()
+        return {"id": t["id"], "data": t["data"]}
 
 
 def printer_layers(p):
@@ -2162,6 +2323,7 @@ def display_summary(name, max_jobs=8):
            "job": "", "fil": [], "warn": "", "button": "",
            "pct": -1, "left": "", "done": "",             # progress bar and big times
            "layer": "",                                   # "120/300" while printing
+           "thumb": "",                                   # id of the print's picture, if any
            "bar": "",                                     # wording for the bar, when not printing
            "resume": False,                               # offer "Resume" (paused)
            "undo": False,                                 # offer "Not ready" (takes Set Ready back)
@@ -2181,6 +2343,8 @@ def display_summary(name, max_jobs=8):
     layers = printer_layers(p) if state in ("printing", "paused") else None
     if layers:
         out["layer"] = "%d/%d" % layers
+    if state in ("printing", "paused"):
+        out["thumb"] = printer_thumb(name)["id"]
     mins = p.get("eta_minutes")
     if state in ("printing", "paused") and isinstance(mins, (int, float)) and mins >= 0:
         mins = round(mins)
@@ -2648,6 +2812,18 @@ class Handler(BaseHTTPRequestHandler):
                                        # not shown to someone who hasn't logged in
                                        "version": VERSION if authed or not auth_required() else "",
                                        }).encode())
+        elif path == "/api/display/thumb":
+            # The picture of what a display's printer is printing: THUMB_PX square, 16 bits
+            # a pixel, as base64 text (see thumb_565).
+            name = display_printer(self.headers)
+            if name is None:
+                self.send(401, b'{"error":"Unknown display token"}')
+            else:
+                data = printer_thumb(name)["data"]
+                if data:
+                    self.send(200, base64.b64encode(data), "text/plain")
+                else:
+                    self.send(404, b'{"error":"No picture"}')
         elif path == "/api/display":
             # A printer display, identified by its own token instead of a page login.
             name = display_printer(self.headers)

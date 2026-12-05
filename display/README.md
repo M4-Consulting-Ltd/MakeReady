@@ -141,6 +141,10 @@ firmware carries a compressed copy of it; after editing the page, run
 - **While printing:** the estimated time left and the estimated completion time in
   large type, and a bar along the bottom reading "PRINTING 28%" that fills with green
   as the print goes on. Nothing about waiting jobs is shown while the printer is busy.
+  At the right is a small picture of what is printing (Watchtower's thumbnail for the
+  job, shrunk to 96 pixels by the MakeReady server). It needs the Watchtower login in
+  the page's Settings, and appears a few seconds after the print starts; it is left
+  out when the screen has filament to load to show instead.
 - **Otherwise, a status line:** e.g. "Plate needs clearing" or "Paused or error".
 - **Advice, once the print is finished:**
   - "Load for next job:" with the job and the filament to load, each with a colour dot.
