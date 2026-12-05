@@ -320,7 +320,8 @@ standing at the machine can see what it needs without opening the page.
 
 - **While printing:** estimated time left and estimated completion time in large type,
   and a bar that fills as the print goes on, with the percentage and, when the
-  Watchtower login is set, the layer.
+  Watchtower login is set, the layer. With the login set, a small picture of what is
+  printing sits at the right: the thumbnail Watchtower shows for the job.
 - **When paused:** the time left, still large, and a **Resume print** button.
 - **When the print is done:** either **Set Ready picks up:** with the next job, or
   **Load for next job:** with the filament to fetch, by colour name and weight. A warning
