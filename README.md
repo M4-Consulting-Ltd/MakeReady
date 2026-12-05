@@ -67,6 +67,7 @@ with or endorsed by Watchtower.
 - [Printer firmware](#printer-firmware)
 - [Printer displays](#printer-displays)
 - [Running it permanently](#running-it-permanently)
+- [Building on your own runner](#building-on-your-own-runner)
 - [Security](#security)
 - [How it works](#how-it-works)
 - [Limitations](#limitations)
@@ -505,6 +506,26 @@ the mounted folder.
 The image is built and pushed to GitHub's container registry by
 `.github/workflows/docker.yml` on every change to `main`. To build it yourself instead,
 run `docker build -t makeready .` in this folder.
+
+## Building on your own runner
+
+The Docker image and the display firmware are built by GitHub Actions, on GitHub's
+machines by default. To build on your own hardware instead:
+
+1. Register a runner: on GitHub, **Settings → Actions → Runners → New self-hosted
+   runner**, and follow the commands it gives on a Linux machine. That machine needs
+   Docker (for the image) and can build the firmware as it is.
+2. Name it to the workflows: **Settings → Secrets and variables → Actions → Variables →
+   New repository variable**, name `RUNNER`, value the runner's label (`self-hosted`,
+   or a label of your own if you have several runners).
+
+Both workflows then run there. Delete the variable to go back to GitHub's machines. If
+the variable is set while no runner is online, builds wait in the queue until one is.
+
+Pull requests from forks always build on GitHub's machines whatever the variable says:
+this repository is public, and a stranger's pull request must not run on your hardware.
+For the same reason, under **Settings → Actions → General**, keep "Require approval for
+all external contributors" on.
 
 ## Security
 

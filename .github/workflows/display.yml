@@ -17,7 +17,11 @@ permissions:
 # Actions are pinned to commit hashes so a moved tag can't change what builds the firmware.
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Runs on your own runner when the repository variable RUNNER names its label (for
+    # example "self-hosted"); otherwise on GitHub's machines. Pull requests from forks
+    # always use GitHub's: this repository is public, and a fork's code must not run on
+    # your hardware.
+    runs-on: ${{ (vars.RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: write        # only used by the release step, which runs on main
     steps:
