@@ -344,6 +344,14 @@ globals:
   - {id: g_q_tag,   type: "std::array<std::string, ${max_jobs}>"}        # "Queued", "Assigned here", "Soft: P1S-3"
   - {id: g_q_fn,    type: "std::array<int, ${max_jobs}>"}
   - {id: g_q_fx,    type: "std::array<int, ${max_jobs}>"}                # filaments beyond the four shown
+  - {id: g_q_pic,   type: "std::array<bool, ${max_jobs}>"}               # the server has a picture of it
+  # The picture of the job that is open on the job page, fetched when it is opened and
+  # dropped when it is closed. g_jthumb_job is the job it shows, g_jthumb_req the one
+  # last asked for (so a job with no picture is asked about once, not every redraw).
+  - {id: g_jthumb,     type: "std::vector<uint16_t>"}
+  - {id: g_jthumb_job, type: int, initial_value: "0"}
+  - {id: g_jthumb_req, type: int, initial_value: "0"}
+  - {id: g_url_jthumb, type: std::string, initial_value: '""'}
   - {id: g_q_id,    type: "std::array<int, ${max_jobs}>"}                # Watchtower's job number, 0 if not sent
   - {id: g_next_job, type: int,       initial_value: "0"}      # job being moved to the top of the queue
   - {id: g_url_next, type: std::string, initial_value: '""'}
@@ -507,6 +515,7 @@ script:
                             }
                             id(g_q_fn)[q] = m;
                             id(g_q_fx)[q] = j["x"] | 0;
+                            id(g_q_pic)[q] = j["p"] | false;
                             id(g_q_id)[q] = j["i"] | 0;
                             q++;
                           }
@@ -577,6 +586,45 @@ script:
                   if (out.size() != px) return;
                   id(g_thumb).swap(out);
                   id(g_thumb_id) = id(g_thumb_want);
+              - component.update: screen
+
+  # Fetch the picture of the job open on the job page (g_jthumb_req), the same way.
+  - id: fetch_jthumb
+    mode: restart
+    then:
+      - http_request.get:
+          url: !lambda return id(g_url_jthumb).c_str();
+          request_headers:
+            Authorization: !lambda return id(g_auth).c_str();
+          capture_response: true
+          max_response_buffer_size: 25600
+          on_response:
+            then:
+              - lambda: |-
+                  const size_t px = 96 * 96;
+                  if (response->status_code != 200 || body.size() < px * 2 * 4 / 3) return;
+                  std::vector<uint16_t> out;
+                  out.reserve(px);
+                  uint32_t acc = 0;
+                  int bits = 0, have = 0;
+                  uint8_t hi = 0;
+                  for (char c : body) {
+                    int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26
+                          : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+                    if (v < 0) continue;                       // padding, line ends
+                    acc = (acc << 6) | v;
+                    bits += 6;
+                    if (bits < 8) continue;
+                    bits -= 8;
+                    uint8_t byte = (acc >> bits) & 0xFF;
+                    if (have++ % 2 == 0) hi = byte;
+                    else if (out.size() < px) out.push_back((hi << 8) | byte);
+                  }
+                  if (out.size() != px) return;
+                  // Still the job that is open? (Another may have been tapped meanwhile.)
+                  if (body.empty() || id(g_url_jthumb).find("id=" + std::to_string(id(g_jthumb_req))) == std::string::npos) return;
+                  id(g_jthumb).swap(out);
+                  id(g_jthumb_job) = id(g_jthumb_req);
               - component.update: screen
 
   # Ask the server to re-read the filament in the printer's empty AMS slots.
@@ -814,6 +862,24 @@ display:
         return;
       }
 
+      // Draws a 96 x 96 picture (16 bits a pixel) with its top left corner at x0, y0.
+      auto picture = [&](const std::vector<uint16_t> &pic, int x0, int y0) {
+        if (pic.size() != 96 * 96) return;
+        const uint16_t *px = pic.data();
+        for (int y = 0; y < 96; y++)
+          for (int x = 0; x < 96; x++) {
+            uint16_t v = *px++;
+            it.draw_pixel_at(x0 + x, y0 + y, Color(((v >> 11) & 31) * 255 / 31, ((v >> 5) & 63) * 255 / 63, (v & 31) * 255 / 31));
+          }
+      };
+
+      // The open job's picture is only kept while its page is open.
+      if (!(id(g_page) == 1 && id(g_q_sel) >= 0 && id(g_q_sel) < id(g_q_n)) &&
+          (id(g_jthumb_req) != 0 || !id(g_jthumb).empty())) {
+        std::vector<uint16_t>().swap(id(g_jthumb));
+        id(g_jthumb_job) = id(g_jthumb_req) = 0;
+      }
+
       // Two small dots in the top bar show which of the two pages is on screen.
       auto pager = [&](int page) {
         it.filled_circle(262, 19, 3, page == 0 ? TEXT : MUTED);
@@ -842,6 +908,16 @@ display:
           std::string where = id(g_q_tag)[s];
           if (!id(g_q_time)[s].empty()) where += (where.empty() ? "" : "  ") + id(g_q_time)[s];
           it.print(312, 68, id(f_small), MUTED, TextAlign::TOP_RIGHT, where.c_str());
+          // Its picture, at the right, once fetched. Asked for once when the job is opened.
+          int jid = id(g_q_id)[s];
+          if (id(g_q_pic)[s] && jid > 0 && id(g_jthumb_req) != jid) {
+            id(g_jthumb_req) = jid;
+            id(g_url_jthumb) = id(g_base) + "/api/display/job-thumb?id=" + std::to_string(jid);
+            id(fetch_jthumb).execute();
+          }
+          bool pic = jid > 0 && id(g_jthumb_job) == jid && id(g_jthumb).size() == 96 * 96;
+          if (pic) picture(id(g_jthumb), 216, 88);
+          int right = pic ? 208 : 312;                // where the filament lines end
           if (id(g_q_fn)[s] == 0)
             it.print(12, 100, id(f_small), MUTED, "No filament details for this job");
           for (int k = 0; k < id(g_q_fn)[s]; k++) {
@@ -850,8 +926,11 @@ display:
             bool have = id(g_q_fok)[s][k];
             it.filled_circle(22, y + 11, 8, Color((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF));
             it.circle(22, y + 11, 8, MUTED);
-            it.print(312, y + 3, id(f_small), have ? GREEN : RED, TextAlign::TOP_RIGHT, have ? "loaded" : "LOAD");
-            it.print(40, y, id(f_text), TEXT, fit(id(g_q_ft)[s][k], id(f_text), 210).c_str());
+            // Beside a picture there is only room to flag the ones still to load.
+            if (!pic || !have)
+              it.print(right, y + 3, id(f_small), have ? GREEN : RED, TextAlign::TOP_RIGHT, have ? "loaded" : "LOAD");
+            it.print(40, y, id(f_text), TEXT,
+                     fit(id(g_q_ft)[s][k], id(f_text), !pic ? 210 : have ? right - 40 : right - 86).c_str());
           }
           // Hold to put this job at the top of Watchtower's queue. A tap anywhere goes back.
           if (id(g_q_id)[s] > 0) {
@@ -910,13 +989,7 @@ display:
 
       // The picture of what is printing, at the right of the screen, if there is one.
       auto thumb = [&](int x0, int y0) {
-        if (id(g_thumb_id).empty() || id(g_thumb).size() != 96 * 96) return;
-        const uint16_t *px = id(g_thumb).data();
-        for (int y = 0; y < 96; y++)
-          for (int x = 0; x < 96; x++) {
-            uint16_t v = *px++;
-            it.draw_pixel_at(x0 + x, y0 + y, Color(((v >> 11) & 31) * 255 / 31, ((v >> 5) & 63) * 255 / 63, (v & 31) * 255 / 31));
-          }
+        if (!id(g_thumb_id).empty()) picture(id(g_thumb), x0, y0);
       };
 
       // Header: printer name, with a dot in the state colour.

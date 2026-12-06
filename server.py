@@ -1065,6 +1065,54 @@ def _grams_left(a):
     return round(left) if isinstance(left, (int, float)) and left > 0 else None
 
 
+# Pictures of waiting jobs, for the displays' job page. JOB_PICS says where Watchtower
+# keeps each job's picture (never sent to the page); JOB_THUMBS holds the shrunk ones.
+JOB_PICS = {}                    # job id (text) -> a "data:" picture or a private-API path
+JOB_THUMBS = {}                  # source -> shrunk picture, b"" if it couldn't be had
+
+
+def job_pic_source(j, md):
+    """Where a waiting job's picture is: one sent with the job, else the thumbnail of
+    its plate in Watchtower's Library. "" if neither."""
+    for v in (j.get("thumbnail_data"), md.get("recolored_thumbnail"), md.get("thumbnail_data"),
+              j.get("thumbnail_url"), md.get("thumbnail_url")):
+        if isinstance(v, str) and (v.startswith("data:image/") or v.startswith("/api/")):
+            return v
+    uuid = str(md.get("file_uuid") or j.get("file_uuid") or "")
+    if re.fullmatch(r"[0-9a-fA-F-]{8,64}", uuid):
+        plate = md.get("plate_index")
+        return "/api/library/files/%s/plates/%d/thumbnail" % (
+            uuid, plate if isinstance(plate, int) and plate > 0 else 1)
+    return ""
+
+
+def job_thumb(job_id):
+    """The shrunk picture of a waiting job (see thumb_565), or b"" if there is none."""
+    with LOCK:
+        src = JOB_PICS.get(str(job_id), "")
+        if src in JOB_THUMBS:
+            return JOB_THUMBS[src]
+    if not src:
+        return b""
+    data = b""
+    try:
+        if src.startswith("data:"):
+            raw = base64.b64decode(src.split(",", 1)[-1])
+        else:
+            raw = cam_fetch(src)
+            if raw[:1] in (b"{", b"["):                  # wrapped in a JSON reply
+                got = _unwrap(json.loads(raw)) or {}
+                raw = base64.b64decode(str(got.get("thumbnail_data") or "").split(",", 1)[-1])
+        data = thumb_565(raw)
+    except Exception:
+        pass
+    with LOCK:
+        if len(JOB_THUMBS) > 60:                         # jobs come and go; start afresh
+            JOB_THUMBS.clear()
+        JOB_THUMBS[src] = data
+    return data
+
+
 def _slot_label(a, bambu):
     """What to call a filament slot: "AMS 2" on a Bambu printer; on another maker's, the
     name of its own filament system if Watchtower gives one ("CFS 2"), else "Slot 2"."""
@@ -1081,6 +1129,7 @@ def build_queue(queue, assignments, table):
     """Combine Watchtower's queue and filament assignments into what the page shows."""
     loaded, models = {}, {}
     no_reread = []
+    pics = {}
     for pid, entry in (assignments.get("printers") or {}).items():
         info = table.get(str(pid)) or {"name": "Printer %s" % str(pid)[:8], "model": ""}
         models[info["name"]] = info["model"]
@@ -1166,7 +1215,11 @@ def build_queue(queue, assignments, table):
                 if want not in needs.setdefault(best["printer"], []):
                     needs[best["printer"]].append(want)
         order = order_number(j, md, lookups)
+        src = job_pic_source(j, md)
+        if src and j.get("id") is not None:
+            pics[str(j["id"])] = src
         jobs.append({"id": j.get("id"), "status": j.get("status"),
+                     "pic": bool(src),                     # Watchtower has a picture of it
                      # the order number, when the job belongs to one, leads the name
                      "name": ("(%s) " % order if order else "") + _job_name(j, md),
                      # made for a shop order: these lead the lists
@@ -1189,6 +1242,9 @@ def build_queue(queue, assignments, table):
     # Watchtower's own order.
     jobs.sort(key=lambda x: (not x["for_order"], not (x["best"] and not x["printer"]),
                              x["order"], x["created"]))
+    with LOCK:
+        JOB_PICS.clear()
+        JOB_PICS.update(pics)
     # no_reread: printers whose filament can't be re-read from here (not Bambu's AMS).
     return {"jobs": jobs, "loaded": loaded, "needs": needs, "no_reread": sorted(no_reread)}
 
@@ -2391,6 +2447,7 @@ def display_summary(name, max_jobs=8):
         lacking = j["missing_by"][name]
         out["jobs"].append({
             "i": j.get("id"),                                # for "print this next"
+            "p": bool(j.get("pic")),                         # has a picture to fetch
             # where the job stands: "Queued", "Assigned here", "Soft: P1S-3"
             "a": "Queued" if not j.get("printer")
                  else ("Soft: here" if j.get("soft") else "Assigned here") if j["printer"] == name
@@ -2812,6 +2869,17 @@ class Handler(BaseHTTPRequestHandler):
                                        # not shown to someone who hasn't logged in
                                        "version": VERSION if authed or not auth_required() else "",
                                        }).encode())
+        elif path == "/api/display/job-thumb":
+            # The picture of a waiting job, for the display's job page. Same form as below.
+            if display_printer(self.headers) is None:
+                self.send(401, b'{"error":"Unknown display token"}')
+            else:
+                query = urllib.parse.parse_qs(self.path.partition("?")[2])
+                data = job_thumb((query.get("id") or [""])[0])
+                if data:
+                    self.send(200, base64.b64encode(data), "text/plain")
+                else:
+                    self.send(404, b'{"error":"No picture"}')
         elif path == "/api/display/thumb":
             # The picture of what a display's printer is printing: THUMB_PX square, 16 bits
             # a pixel, as base64 text (see thumb_565).
