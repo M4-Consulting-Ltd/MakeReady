@@ -189,7 +189,9 @@ Jobs fixed to another printer, and jobs for other printer models, are left out. 
 
 **Tap a job** to see the filaments it needs: colour, name, weight and material for each,
 marked "loaded" in green if this printer has it or "LOAD" in red if it doesn't. Tap
-again to go back to the list.
+again to go back to the list. When Watchtower has a picture of the job (the thumbnail
+of its plate in the Library), it appears at the right a moment after the page opens;
+beside it only the filaments still to load are marked.
 
 **Hold: print this next**, at the bottom of that page, moves the job to the top of
 Watchtower's queue, so it is the next one sent to a suitable printer that is ready with

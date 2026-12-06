@@ -340,6 +340,7 @@ standing at the machine can see what it needs without opening the page.
   of them this printer has loaded, with a **Print this next** button (held for most of a second)
   that moves it to the top of Watchtower's queue, and also sets the printer ready when
   it is waiting for that with the job's filament loaded.
+  The job's picture from Watchtower's Library is shown beside the filaments.
 - **Dimming:** the screen dims after five minutes without a touch, and a touch brings
   it back. Whether it dims, and how far, is [set for all displays](#settings-for-all-displays).
 
