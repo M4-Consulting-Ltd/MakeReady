@@ -617,12 +617,6 @@ plate is waiting and the Set Ready button is live.
   Bambu ones have been seen working on a real farm; the Prusa, Qidi and Snapmaker ones
   were built without such a printer to try, so how Watchtower names their models may
   need adjusting.
-- **Printers going offline:** MakeReady shows what Watchtower reports. To find out
-  whether drops come from a printer's network or from Watchtower, run
-  `python3 tools/watchtower-monitor.py` on a computer on the same network (see the top
-  of that file): it logs every drop, whether printers dropped together, when Watchtower
-  itself was slow or silent, and, given a printer's address, whether the printer still
-  answered on the network when Watchtower lost it.
 - **Other makers' printers** get everything Watchtower's API offers for any printer:
   status, Set Ready, loaded filament, the queue, displays. Two things are Bambu-only:
   re-reading filament tags (the button is left off other printers) and sending a
