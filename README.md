@@ -151,6 +151,11 @@ same name. Environment variables win.
 
 ### Printer cards
 
+The cards are in name order. The menu beside **Settings** switches to **By time left**:
+printers with a plate to clear or sitting ready come first, then those printing or
+paused with the least time left, and offline ones last. The choice is remembered in
+that browser.
+
 | Card | Meaning | Buttons |
 |---|---|---|
 | Green | Ready for the next job | **Not ready**: takes a Set Ready back, until a job is sent (needs the Watchtower login) |
