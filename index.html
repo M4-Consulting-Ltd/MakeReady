@@ -121,6 +121,9 @@
   .fw-row .st { text-align: right; font-variant-numeric: tabular-nums; }
   .fw-row .st.good { color: var(--green); } .fw-row .st.bad { color: var(--red); }
   .fw-row .err { grid-column: 2 / -1; color: var(--red); font-size: 13px; }
+  .fw-row .code { grid-column: 2 / -1; justify-self: start; background: none; border: 0; padding: 2px 0;
+                  min-height: 0; color: var(--text); font-size: 13px; text-decoration: underline;
+                  cursor: pointer; }
   .fw-all { display: flex; gap: 8px; align-items: center; padding: 8px 10px; font-size: 13px;
             font-weight: 600; margin: 0; background: var(--bg); border-radius: 8px 8px 0 0; }
   .fw-all input { width: 18px; height: 18px; margin: 0; }
@@ -391,7 +394,8 @@
       <button type="button" id="fw-upload" class="plain">Upload</button>
     </div>
     <div id="fw-upbar" class="recv" hidden><i></i></div>
-    <p class="fw-step"><b>2. The printers</b> Only choose printers of the model the file is for.
+    <p class="fw-step"><b>2. The printers</b> Each printer needs its access code set here once (it is on the
+      printer's screen, under its network settings). Only choose printers of the model the file is for.
       Printers that are printing can't be chosen.</p>
     <div id="fw-list" class="fw-list"></div>
     <p class="fw-step"><b>3. On each printer</b> Once the file is copied, start the update from
@@ -1441,6 +1445,18 @@ $('settings-form').addEventListener('submit', async e => {
 const fwDlg = $('fw');
 let fwTimer = null, fwPicked = new Set(), fwLast = null, fwUploading = false;
 const fwSize = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+// Ask for a printer's access code and hand it to the server, which keeps it. It is
+// never sent back to the page.
+async function fwCode(name, had) {
+  const code = prompt('Access code for ' + name + '\n\nIt is on the printer\'s screen, under its ' +
+    'network settings (eight letters and digits).' + (had ? '\nLeave empty to forget the saved one.' : ''), '');
+  if (code === null || (!had && !code.trim())) return;
+  const r = await fetch('api/printer-firmware/code', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, code: code.trim() }) });
+  $('fw-error').textContent = r.ok ? '' : (await r.json().catch(() => ({}))).error || 'Could not save the code.';
+  fwLoad();
+}
+
 function fwRender(d) {
   fwLast = d;
   $('fw-off').hidden = d.enabled;
@@ -1496,6 +1512,13 @@ function fwRender(d) {
       st.classList.toggle('bad', j.state === 'failed');
     }
     row.append(box, name, st);
+    // Watchtower keeps the printers' access codes to itself, so each is entered here once.
+    if (p.bambu) {
+      const set = el('button', 'code', p.coded ? 'Change access code' : 'Set access code');
+      set.type = 'button';
+      set.addEventListener('click', e => { e.preventDefault(); fwCode(p.name, p.coded); });
+      row.append(set);
+    }
     if (j && j.state === 'failed' && j.error) row.append(el('span', 'err', j.error));
     if (j && j.state === 'done' && j.note) row.append(el('small', 'err', j.note));
     list.append(row);
