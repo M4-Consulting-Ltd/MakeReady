@@ -307,8 +307,13 @@ What to know:
   model a file is for: choose only printers the file is meant for.
 - **How it reaches the printers:** over each printer's own file service (FTPS, port 990),
   logging in with the printer's access code. The server running MakeReady has to be able
-  to reach the printers on that port. The addresses and access codes are read from
-  Watchtower when needed; they are not stored by MakeReady or sent to the browser.
+  to reach the printers on that port. The addresses are read from Watchtower when
+  needed.
+- **Access codes are entered once per printer.** Watchtower keeps the codes it holds to
+  itself, so each row in the dialog has **Set access code**: type the code from the
+  printer's screen (its network settings). MakeReady saves it in `config.json` on the
+  server and never sends it back to the browser. If a printer's code changes, use
+  **Change access code**.
 - **Offline updates need a recent firmware already on the printer** (see the maker's
   notes for your model), and a card with room for the file.
 - **Not yet tried on a real printer:** see [Limitations](#limitations).
@@ -546,8 +551,9 @@ all external contributors" on.
   `set_ready`, `resume`, `pause` and `cancel`, taking a Set Ready back, re-reading the
   tags of empty AMS slots, and moving a waiting job to the top of the queue, and only
   at the Watchtower address in Settings.
-- **Printer access codes:** sending firmware reads each chosen printer's address and
-  access code from Watchtower and uses them only to copy the file to that printer. The
+- **Printer access codes:** the codes entered for sending firmware are kept in
+  `config.json` on the server (readable only by the account MakeReady runs as) and used
+  only to copy the file to that printer; the page can set them but never read them. The
   printer's certificate can't be checked against its address, so the access code is what
   identifies it.
 - **Open without the password:** the home-screen icons and the page's name, and the

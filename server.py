@@ -87,7 +87,7 @@ CFG = load_config()
 LOCK = threading.Lock()
 SAVED_KEYS = ("WATCHTOWER_URL", "WATCHTOWER_API_KEY", "WATCHTOWER_CA", "WATCHTOWER_INSECURE",
               "WATCHTOWER_USERNAME", "WATCHTOWER_PASSWORD", "PAGE_PASSWORD_HASH",
-              "SESSION_SECRET", "DISPLAY_TOKENS", "DISPLAY_SETTINGS")
+              "SESSION_SECRET", "DISPLAY_TOKENS", "DISPLAY_SETTINGS", "PRINTER_CODES")
 
 
 def truthy(v):
@@ -2237,11 +2237,15 @@ def fw_targets():
             mqtt = p.get("mqtt_settings") if isinstance(p.get("mqtt_settings"), dict) else {}
             cams = [c for c in p.get("cameras") or [] if isinstance(c, dict)]
             kind = " ".join(str(p.get(k) or "") for k in ("make", "plugin", "type")).lower()
+            # Watchtower hides the access codes it holds (they come back as "***...***"),
+            # so a code normally has to be entered in the firmware dialog; one that does
+            # come through whole is used.
+            theirs = str(mqtt.get("password")
+                         or next((c["access_code"] for c in cams if c.get("access_code")), "")
+                         or "")
             found[str(p["name"])] = {
                 "host": str(p.get("ip_address") or mqtt.get("broker") or "").strip(),
-                "code": str(mqtt.get("password")
-                            or next((c["access_code"] for c in cams if c.get("access_code")), "")
-                            or ""),
+                "code": "" if "*" in theirs else theirs,
                 "model": str(p.get("model") or ""),
                 "bambu": "bambu" in kind or not kind.strip()}
     except Exception:
@@ -2249,6 +2253,39 @@ def fw_targets():
     with FW_LOCK:
         FW.update(targets=found, targets_at=time.time() if found else 0)
     return found
+
+
+def printer_codes():
+    """{printer name: access code} as entered in the firmware dialog. Never sent to the page."""
+    saved = CFG.get("PRINTER_CODES")
+    return {str(k): str(v) for k, v in saved.items() if v} if isinstance(saved, dict) else {}
+
+
+def fw_code_save(name, code):
+    """(status, body) for POST /api/printer-firmware/code: keep, or with an empty code
+    forget, a printer's access code."""
+    name, code = str(name or "").strip(), str(code or "").strip()
+    if not name or len(name) > 100:
+        return 400, {"error": "Which printer?"}
+    if code and not re.fullmatch(r"[A-Za-z0-9]{4,32}", code):
+        return 400, {"error": "An access code is letters and digits only, usually eight of "
+                              "them. It is on the printer's screen, under its network settings."}
+    with LOCK:
+        codes = printer_codes()
+        if code:
+            codes[name] = code
+        else:
+            codes.pop(name, None)
+        CFG["PRINTER_CODES"] = codes
+        save_config()
+    with FW_LOCK:
+        FW["jobs"].pop(name, None)                # an old "refused the access code" goes
+    return 200, {"ok": True}
+
+
+def fw_code(name, target):
+    """The access code to use for a printer: the one entered here, else Watchtower's."""
+    return printer_codes().get(name) or (target or {}).get("code", "")
 
 
 def fw_status():
@@ -2262,6 +2299,7 @@ def fw_status():
         jobs = {k: dict(v) for k, v in FW["jobs"].items()}
         uploading = FW["uploading"]
     rows = []
+    codes = printer_codes()
     for p in printers:
         name = p["name"]
         t = targets.get(name)
@@ -2271,8 +2309,10 @@ def fw_status():
             why = "Watchtower has no details for it"
         elif not t["bambu"]:
             why = "Files can only be sent to Bambu printers"
-        elif not t["host"] or not t["code"]:
-            why = "No address or access code in Watchtower"
+        elif not t["host"]:
+            why = "No address for it in Watchtower"
+        elif not fw_code(name, t):
+            why = "Needs its access code"
         elif state == "offline":
             why = "Offline"
         elif state in ("printing", "paused"):
@@ -2282,6 +2322,8 @@ def fw_status():
                      "latest": (firmware.get(name) or {}).get("latest", "")
                                if (firmware.get(name) or {}).get("update") else "",
                      "link": (firmware.get(name) or {}).get("link", ""),
+                     # whether a code can be entered for it, and whether one has been
+                     "bambu": bool(t and t["bambu"]), "coded": name in codes,
                      "ok": not why, "why": why, "job": jobs.get(name)})
     with LOCK:
         checked = LATEST["checked"]
@@ -2302,7 +2344,7 @@ def fw_copy(name, target, path, filename, size):
         ftp = _PrinterFTP(context=_fw_context())
         try:
             ftp.connect(target["host"], FW_PORT, timeout=30)
-            ftp.login("bblp", target["code"])
+            ftp.login("bblp", fw_code(name, target))
             ftp.prot_p()
             sent = [0, -1]
 
@@ -2325,7 +2367,8 @@ def fw_copy(name, target, path, filename, size):
         except ftplib.error_perm as e:
             text = str(e)
             _fw_job(name, state="failed", error=(
-                "The printer refused the access code." if text.startswith("530")
+                "The printer refused the access code. Check it on the printer's screen "
+                "(network settings) and set it again here." if text.startswith("530")
                 else "The printer refused the file: %s" % text[:120]))
         except (OSError, EOFError, ftplib.Error) as e:
             reason = getattr(e, "strerror", None) or str(e) or e.__class__.__name__
@@ -3092,6 +3135,9 @@ class Handler(BaseHTTPRequestHandler):
                 status, out = fw_push(data.get("printers") if isinstance(data, dict) else None)
             elif parts[3] == "remove":
                 status, out = fw_remove()
+            elif parts[3] == "code":
+                data = data if isinstance(data, dict) else {}
+                status, out = fw_code_save(data.get("name"), data.get("code"))
             else:
                 status, out = 404, {"error": "Not found"}
             self.send(status, json.dumps(out).encode())
