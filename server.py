@@ -2544,7 +2544,7 @@ def display_summary(name, max_jobs=8):
            "resume": False,                               # offer "Resume" (paused)
            "undo": False,                                 # offer "Not ready" (takes Set Ready back)
            "reread": False, "rereading": False,           # offer "re-read the AMS"; one is running
-           "requeue": False,                              # offer "stop and re-queue"
+           "stop": False, "requeue": False,               # offer "stop", and "stop and re-queue"
            "queue": [], "more": 0,                        # second page: waiting jobs
            "jobs": [], "jmore": 0}                        # the same, longer, with each job's filaments
     printers, err = printers_cached()
@@ -2649,14 +2649,15 @@ def display_summary(name, max_jobs=8):
     out["undo"] = bool(state == "ready" and not got and all(cam_creds()) and root_url())
     out["resume"] = state == "paused"
     # Printing or paused, with the Watchtower login: offer to stop and queue the job again.
-    out["requeue"] = bool(state in ("printing", "paused") and all(cam_creds()) and root_url())
+    out["stop"] = state in ("printing", "paused")
+    out["requeue"] = bool(out["stop"] and all(cam_creds()) and root_url())
     note = requeue_notes().get(name)
     with LOCK:
         refused = DISPLAY_NOTES.get(name)
     if refused and time.time() < refused[1] and state in ("printing", "paused"):
         out.update(head="Nothing was stopped:", good=False, job=refused[0], fil=[])
     if note and note["state"] == "stopping":
-        out["requeue"] = False
+        out["stop"] = out["requeue"] = False
         out["sub"] = "Stopping, then re-queueing"
     elif note and not out["warn"] and state not in ("printing", "paused"):
         out["warn"] = ("Re-queued: %s" % note["job"] if note["state"] == "done"
@@ -3185,6 +3186,20 @@ class Handler(BaseHTTPRequestHandler):
                                         % urllib.parse.quote(name, safe=""), COMMANDS["set-ready"])
             with LOCK:
                 PRINTERS["at"] = 0                           # show the new state straight away
+            self.send(status, body or b"{}", retry_after=ra)
+            return
+        if parts == ["", "api", "display", "stop"]:
+            # From a printer display: stop its own printer's print, for good.
+            name = display_printer(self.headers)
+            if name is None:
+                self.send(401, b'{"error":"Unknown display token"}')
+                return
+            status, body, ra = upstream("POST", "/printers/%s/commands"
+                                        % urllib.parse.quote(name, safe=""), COMMANDS["stop"])
+            with LOCK:
+                PRINTERS["at"] = 0
+                if status >= 300:
+                    DISPLAY_NOTES[name] = ("Watchtower refused", time.time() + 60)
             self.send(status, body or b"{}", retry_after=ra)
             return
         if parts == ["", "api", "display", "stop-requeue"]:

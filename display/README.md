@@ -153,11 +153,12 @@ firmware carries a compressed copy of it; after editing the page, run
 - **Hold: Set Ready:** appears when the plate is waiting to be cleared. Hold it for a
   second; it turns brighter while held, then sends. A brush against the screen does nothing.
 - **Stop (tap):** a small button at the bottom right while printing or paused. It opens
-  a page that asks first; **Hold: stop & re-queue** there cancels the print and puts the
-  job back in Watchtower's queue to be printed again from the beginning. A tap anywhere,
-  or twelve seconds, goes back without stopping anything. Needs the Watchtower login,
-  and only works for a job Watchtower started; otherwise the screen says nothing was
-  stopped.
+  a page that asks whether the job should go back in the queue, with two buttons to
+  hold: **Stop only** cancels the job for good, **Stop + re-queue** cancels the print and
+  puts the job back in Watchtower's queue to be printed again from the beginning. A tap
+  anywhere, or twelve seconds, goes back without stopping anything. Re-queueing needs
+  the Watchtower login and a job Watchtower started; without the login the page has
+  the one button, **Hold: stop print**.
 - **Hold: Resume print:** appears when the print is paused. Hold it for most of a second to
   carry on. Check the printer first: it pauses for a reason, such as a filament runout.
 - **Hold: Not ready:** an outlined button on a ready printer, until a job is sent to it.

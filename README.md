@@ -167,7 +167,8 @@ that browser.
 Confirmations, so a stray touch on a wall tablet can't move a machine or lose a print:
 
 - **Pause** and **Stop** open a dialog first. Stop cancels the job; it can't be resumed.
-- **Stop and re-queue**, in the Stop dialog when the Watchtower login is set, cancels
+- With the Watchtower login set, the Stop dialog asks whether the job should go back
+  in the queue. **Stop, don't re-queue** cancels it for good. **Stop and re-queue** cancels
   the print and puts its job back in Watchtower's queue, to be printed again from the
   beginning (the same as stopping it and pressing Retry on it in Watchtower's queue
   history). The card says how it went. It only works for a job Watchtower started: a

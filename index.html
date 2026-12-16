@@ -838,10 +838,11 @@ async function askThenSend(name, action) {
                 'Pause print', 'Keep printing')
     // With the Watchtower login the job can also go back in the queue to be printed again.
     : await ask('Stop ' + name + '?', lastQueue && lastQueue.enabled
-                  ? "Stop print cancels the job for good. Stop and re-queue cancels this print and " +
-                    "puts the job back in Watchtower's queue, to start again from the beginning."
+                  ? "Should the job go back in Watchtower's queue, to be printed again from the " +
+                    "beginning? Stop, don't re-queue cancels it for good."
                   : "The job is cancelled and can't be resumed.",
-                'Stop print', c.state === 'paused' ? 'Keep job' : 'Keep printing',
+                lastQueue && lastQueue.enabled ? "Stop, don't re-queue" : 'Stop print',
+                c.state === 'paused' ? 'Keep job' : 'Keep printing',
                 lastQueue && lastQueue.enabled ? 'Stop and re-queue' : '');
   // The printer may have finished or changed state while the question was open.
   if (ok && cards.get(name) === c && allowed()) send(name, ok === 'alt' ? 'stop-requeue' : action);
