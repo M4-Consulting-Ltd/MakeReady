@@ -21,7 +21,7 @@ PCB_L, PCB_W = 86.0, 50.0        # outline: long side, short side
 STACK = 5.5                      # front of the glass to the back of the PCB
 BACK_PARTS = 4.6                 # tallest part on the back of the PCB
 HOLE_D = 3.2                     # mounting holes
-HOLE_L, HOLE_W = 77.1, 41.6      # hole centres: along the long side, across the short side
+HOLE_L, HOLE_W = 78.5, 42.5      # hole centres, measured: along the long side, across the short side
 PCB_T = 1.4                      # thickness of the PCB alone
 USB_OFFSET = 25.0                # centre of the USB-C socket from a long edge (25 = central)
 # The glass, seen from the front with the USB end on the left. It is as wide as the

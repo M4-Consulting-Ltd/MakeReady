@@ -167,6 +167,12 @@ that browser.
 Confirmations, so a stray touch on a wall tablet can't move a machine or lose a print:
 
 - **Pause** and **Stop** open a dialog first. Stop cancels the job; it can't be resumed.
+- **Stop and re-queue**, in the Stop dialog when the Watchtower login is set, cancels
+  the print and puts its job back in Watchtower's queue, to be printed again from the
+  beginning (the same as stopping it and pressing Retry on it in Watchtower's queue
+  history). The card says how it went. It only works for a job Watchtower started: a
+  print begun from the printer's screen or the slicer has nothing to put back, and is
+  left running.
 - **Resume** needs a second tap within 4 seconds.
 - **Set Ready** is a single tap. **Not ready** undoes it if it was pressed by mistake.
 

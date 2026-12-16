@@ -41,7 +41,7 @@ glass measurements below, before relying on it.
 (`pip install manifold3d trimesh`, then `python3 make-case.py`).
 
 Measured on a board: 86 × 50 mm, PCB 1.4 mm thick, 5.5 mm from the glass to the back of
-the PCB, 4.6 mm tallest part on the back, 3.2 mm holes at 77.1 × 41.6 mm centres, USB-C
+the PCB, 4.6 mm tallest part on the back, 3.2 mm holes at 78.5 × 42.5 mm centres (measured), USB-C
 socket central on its short edge.
 
 Assumed, to be measured: the glass is 69.2 mm long and starts 8.4 mm from the board edge

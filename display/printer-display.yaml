@@ -288,6 +288,13 @@ globals:
   - {id: g_url_resume, type: std::string, initial_value: '""'}
   - {id: g_url_reread, type: std::string, initial_value: '""'}
   - {id: g_url_thumb, type: std::string, initial_value: '""'}
+  # Stop and re-queue: offered while printing or paused (g_requeue). A tap on the small
+  # Stop button opens a page that asks first (g_rq_at = when it opened, 0 = closed); a
+  # hold there sends it (g_rq_send).
+  - {id: g_url_requeue, type: std::string, initial_value: '""'}
+  - {id: g_requeue, type: bool, initial_value: "false"}
+  - {id: g_rq_at,   type: uint32_t, initial_value: "0"}
+  - {id: g_rq_send, type: bool, initial_value: "false"}
   # The picture of what is printing: 96 x 96 pixels, 16 bits each, fetched when the server
   # says there is a new one. g_thumb_want is the id the server offers ("" = none),
   # g_thumb_id the one held in g_thumb.
@@ -402,6 +409,7 @@ script:
           id(g_url_resume) = s + "/api/display/resume";
           id(g_url_reread) = s + "/api/display/reread";
           id(g_url_thumb) = s + "/api/display/thumb";
+          id(g_url_requeue) = s + "/api/display/stop-requeue";
           id(g_auth) = "Bearer " + id(cfg_token).state;
           if (!wifi::global_wifi_component->is_connected()) id(g_setup) = 3;
           else if (s.empty() || id(cfg_token).state.empty()) id(g_setup) = 2;
@@ -448,6 +456,7 @@ script:
                           id(g_pct)    = root["pct"]    | -1;
                           id(g_layer)  = root["layer"]  | "";
                           id(g_thumb_want) = root["thumb"] | "";
+                          id(g_requeue) = root["requeue"] | false;
                           id(g_bar)    = root["bar"]    | "";
                           id(g_head)   = root["head"]   | "";
                           id(g_good)   = root["good"]   | false;
@@ -650,6 +659,7 @@ script:
       - http_request.post:
           # The one button is Set Ready on a waiting plate, Not ready on a ready printer.
           url: !lambda |-
+            if (id(g_rq_send)) return id(g_url_requeue).c_str();       // "stop and re-queue"
             if (id(g_next_job) > 0) return id(g_url_next).c_str();     // "print this next"
             if (!id(g_button).empty()) return id(g_url_post).c_str();
             if (id(g_resume)) return id(g_url_resume).c_str();
@@ -662,6 +672,8 @@ script:
       - lambda: |-
           // After "print this next", go back to the printer screen.
           if (id(g_next_job) > 0) { id(g_next_job) = 0; id(g_q_sel) = -1; id(g_q_top) = 0; id(g_page) = 0; }
+          id(g_rq_send) = false;
+          id(g_rq_at) = 0;
       - globals.set: {id: g_sending, value: "false"}
       - script.execute: fetch
 
@@ -1005,6 +1017,23 @@ display:
       bool advice = !id(g_head).empty();
       int y = 96;
 
+      // Stop and re-queue asks first: this page replaces the rest until it is held, tapped
+      // away, or twelve seconds pass.
+      bool can_stop = id(g_requeue) && (printing || st == "paused") && !bar;
+      if (id(g_rq_at) != 0 && (!can_stop || millis() - id(g_rq_at) > 12000) && !id(g_sending)) id(g_rq_at) = 0;
+      if (id(g_rq_at) != 0) {
+        bool held = id(btn_touch).state;
+        it.print(12, 48, id(f_text), TEXT, "Stop this print and put");
+        it.print(12, 72, id(f_text), TEXT, "the job back in the queue?");
+        it.print(12, 104, id(f_small), MUTED, "It will start again from the");
+        it.print(12, 122, id(f_small), MUTED, "beginning on a ready printer.");
+        it.print(12, 152, id(f_small), MUTED, "Tap anywhere to go back");
+        it.filled_rectangle(10, 186, 300, 48, id(g_sending) ? MUTED : held ? AMBER : RED);
+        it.print(160, 210, id(f_big), Color(255, 255, 255), TextAlign::CENTER,
+                 id(g_sending) ? "Stopping..." : held ? "Keep holding..." : "Hold: stop & re-queue");
+        return;
+      }
+
       if (printing && !advice && !id(g_left).empty()) {
         // Printing with nothing to load: use the space for the two things worth reading
         // from across the room.
@@ -1058,7 +1087,16 @@ display:
       // An idle printer also gets a small button at the right that re-reads the AMS: a
       // tap, not a hold. The main button gives up that much width.
       bool reread = id(g_reread) && !printing && !bar && !resume;
-      int bw = reread ? 238 : 300, bx = 10 + bw / 2;
+      // A printer that is printing or paused gets a small Stop button there instead: a tap
+      // opens the page above, which asks before anything is stopped.
+      bool stopbtn = can_stop;
+      int bw = reread || stopbtn ? 238 : 300, bx = 10 + bw / 2;
+      if (stopbtn) {
+        it.filled_rectangle(256, 186, 54, 48, CARD);
+        it.rectangle(256, 186, 54, 48, MUTED);
+        it.filled_rectangle(276, 194, 14, 14, RED);
+        it.print(283, 224, id(f_small), TEXT, TextAlign::CENTER, "Stop");
+      }
       if (reread) {
         bool busy = id(g_rereading);
         it.filled_rectangle(256, 186, 54, 48, CARD);
@@ -1072,7 +1110,7 @@ display:
         it.print(283, 224, id(f_small), ink, TextAlign::CENTER, busy ? "wait" : "AMS");
       }
       if (button) {
-        bool held = id(btn_touch).state && !(reread && id(g_touch_x) >= 252);
+        bool held = id(btn_touch).state && !((reread || stopbtn) && id(g_touch_x) >= 252);
         if (undo) {
           // Quieter than Set Ready: an outline, so it doesn't read as the thing to press.
           it.filled_rectangle(10, 186, bw, 48, id(g_sending) || held ? MUTED : CARD);
@@ -1085,15 +1123,19 @@ display:
                  : undo ? "Hold: Not ready" : resume ? "Hold: Resume print" : "Hold: Set Ready");
       } else if (printing || bar) {
         int pct = id(g_pct) < 0 ? 0 : id(g_pct) > 100 ? 100 : id(g_pct);
-        it.filled_rectangle(10, 186, 300, 48, CARD);
-        if (pct > 0) it.filled_rectangle(10, 186, 300 * pct / 100, 48, GO);
-        it.rectangle(10, 186, 300, 48, GO);
+        it.filled_rectangle(10, 186, bw, 48, CARD);
+        if (pct > 0) it.filled_rectangle(10, 186, bw * pct / 100, 48, GO);
+        it.rectangle(10, 186, bw, 48, GO);
         // With the layer known the bar reads "64%  Layer 120/300".
         std::string label = bar ? id(g_bar)
                           : id(g_pct) < 0 ? std::string("PRINTING")
                           : id(g_layer).empty() ? "PRINTING " + std::to_string(pct) + "%"
                           : std::to_string(pct) + "%  Layer " + id(g_layer);
-        it.print(160, 210, id(f_big), Color(255, 255, 255), TextAlign::CENTER, label.c_str());
+        // Beside the Stop button the bar is narrower: the smaller type keeps the layer on it.
+        int lx, ly, lw, lh;
+        it.get_text_bounds(0, 0, label.c_str(), id(f_big), TextAlign::TOP_LEFT, &lx, &ly, &lw, &lh);
+        it.print(bx, 210, lw > bw - 8 ? id(f_text) : id(f_big), Color(255, 255, 255),
+                 TextAlign::CENTER, label.c_str());
       }
 
 touchscreen:
@@ -1140,6 +1182,18 @@ touchscreen:
           bool tap = abs(dx) < 20 && abs(dy) < 20;
           bool tap_bar = tap && id(g_sw_y0) < 40;
           if (id(g_setup) != 0 || !id(g_ok)) return;
+          // The "stop and re-queue?" page: a tap anywhere but a hold closes it.
+          if (id(g_rq_at) != 0) {
+            if (tap && !id(g_sending)) id(g_rq_at) = 0;
+            return;
+          }
+          // A tap on the Stop button (printer page, printing or paused) opens that page.
+          if (tap && id(g_page) == 0 && id(g_requeue) && id(g_bar).empty() && !id(g_sending)
+              && (id(g_state) == "printing" || id(g_state) == "paused")
+              && id(g_sw_x0) >= 252 && id(g_sw_y0) >= 182) {
+            id(g_rq_at) = millis() | 1;
+            return;
+          }
           // A tap on the AMS button (printer page, idle printer) re-reads the filament.
           if (tap && id(g_page) == 0 && id(g_reread) && !id(g_rereading) && id(g_bar).empty()
               && id(g_state) != "printing" && id(g_sw_x0) >= 252 && id(g_sw_y0) >= 182) {
@@ -1207,9 +1261,18 @@ binary_sensor:
             # deliberate, and the button is still readable when dim. (A tap only wakes.)
             lambda: |-
               // Not when the finger is on the AMS button beside it.
+              // Nor on the Stop button, nor while the "stop and re-queue?" page is up.
               bool on_ams = id(g_reread) && id(g_state) != "printing" && id(g_touch_x) >= 252;
-              return id(g_page) == 0 && !on_ams && (!id(g_button).empty() || id(g_undo) || id(g_resume)) && !id(g_sending);
+              bool on_stop = id(g_requeue) && id(g_touch_x) >= 252;
+              return id(g_page) == 0 && id(g_rq_at) == 0 && !on_ams && !on_stop
+                     && (!id(g_button).empty() || id(g_undo) || id(g_resume)) && !id(g_sending);
           then:
+            - script.execute: set_ready
+      - if:
+          condition:
+            lambda: return id(g_page) == 0 && id(g_rq_at) != 0 && !id(g_sending);
+          then:
+            - globals.set: {id: g_rq_send, value: "true"}
             - script.execute: set_ready
       - if:
           condition:

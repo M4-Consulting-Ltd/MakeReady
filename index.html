@@ -191,7 +191,7 @@
   .disp-server-row input { flex: 1; min-width: 0; font: inherit; padding: 8px; color: var(--text);
                            background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
   dialog legend { font-size: 14px; font-weight: 600; padding: 0 4px; }
-  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+  .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 8px; }
   .btns { display: flex; gap: 8px; margin-top: auto; }   /* buttons line up along the row */
   .btns .main { flex: 1; min-width: 0; }
   .card button.mini { flex: none; width: 52px; padding: 0; display: none; place-items: center;
@@ -422,6 +422,7 @@
   <p id="confirm-text"></p>
   <div class="actions">
     <button type="button" id="confirm-cancel" class="plain">Keep printing</button>
+    <button type="button" id="confirm-alt" class="plain danger" hidden></button>
     <button type="button" id="confirm-ok" class="plain danger"></button>
   </div>
 </dialog>
@@ -677,8 +678,13 @@ function render(printers) {
     btn.textContent = sending ? 'Sending…' : text;
     btn.setAttribute('aria-disabled', !(state === 'plate' || state === 'paused') || sending);
     btn.setAttribute('aria-label', p.name + ': ' + text);
-    c.el.querySelector('.msg').textContent = errors.has(p.name) ? errors.get(p.name).text : '';
-    c.el.querySelector('.msg').classList.toggle('info', !!(errors.has(p.name) && errors.get(p.name).info));
+    // A stop-and-re-queue under way or just over says how it went, unless there is an error to show.
+    const rq = ((lastQueue || {}).requeue || {})[p.name];
+    const rqText = !rq ? '' : rq.state === 'stopping' ? 'Stopping, then putting ' + rq.job + ' back in the queue…'
+      : rq.state === 'done' ? rq.job + ' is back in the queue.' : rq.error;
+    c.el.querySelector('.msg').textContent = errors.has(p.name) ? errors.get(p.name).text : rqText;
+    c.el.querySelector('.msg').classList.toggle('info', errors.has(p.name) ? !!errors.get(p.name).info
+                                                        : !!rq && rq.state !== 'failed');
     if (c.filState !== state) { c.filState = state; renderCardFilament(p.name, c); }   // advice depends on state
   }
   for (const [name, c] of cards) if (!seen.has(name)) { c.el.remove(); cards.delete(name); }
@@ -799,7 +805,12 @@ async function press(name) {
 // Both ask first in a dialog; Stop cancels the job for good.
 const confirmDlg = document.getElementById('confirm');
 let confirmDone = null;
-function ask(title, text, okLabel, cancelLabel) {
+// Resolves true for the main button, false for cancel, and 'alt' for the optional third
+// button (altLabel), which is only shown when asked for.
+function ask(title, text, okLabel, cancelLabel, altLabel) {
+  const alt = document.getElementById('confirm-alt');
+  alt.hidden = !altLabel;
+  alt.textContent = altLabel || '';
   document.getElementById('confirm-title').textContent = title;
   document.getElementById('confirm-text').textContent = text;
   document.getElementById('confirm-ok').textContent = okLabel;
@@ -811,10 +822,11 @@ function ask(title, text, okLabel, cancelLabel) {
   return new Promise(resolve => { confirmDone = resolve; });
 }
 document.getElementById('confirm-ok').addEventListener('click', () => confirmDlg.close('ok'));
+document.getElementById('confirm-alt').addEventListener('click', () => confirmDlg.close('alt'));
 document.getElementById('confirm-cancel').addEventListener('click', () => confirmDlg.close());
 confirmDlg.addEventListener('close', () => {
   const done = confirmDone; confirmDone = null;
-  if (done) done(confirmDlg.returnValue === 'ok');
+  if (done) done(confirmDlg.returnValue === 'alt' ? 'alt' : confirmDlg.returnValue === 'ok');
 });
 
 async function askThenSend(name, action) {
@@ -824,10 +836,15 @@ async function askThenSend(name, action) {
   const ok = action === 'pause'
     ? await ask('Pause ' + name + '?', 'The print stops where it is and can be resumed.',
                 'Pause print', 'Keep printing')
-    : await ask('Stop ' + name + '?', "The job is cancelled and can't be resumed.",
-                'Stop print', c.state === 'paused' ? 'Keep job' : 'Keep printing');
+    // With the Watchtower login the job can also go back in the queue to be printed again.
+    : await ask('Stop ' + name + '?', lastQueue && lastQueue.enabled
+                  ? "Stop print cancels the job for good. Stop and re-queue cancels this print and " +
+                    "puts the job back in Watchtower's queue, to start again from the beginning."
+                  : "The job is cancelled and can't be resumed.",
+                'Stop print', c.state === 'paused' ? 'Keep job' : 'Keep printing',
+                lastQueue && lastQueue.enabled ? 'Stop and re-queue' : '');
   // The printer may have finished or changed state while the question was open.
-  if (ok && cards.get(name) === c && allowed()) send(name, action);
+  if (ok && cards.get(name) === c && allowed()) send(name, ok === 'alt' ? 'stop-requeue' : action);
 }
 
 async function send(name, action) {
@@ -841,6 +858,10 @@ async function send(name, action) {
     const r = await fetch('api/printers/' + encodeURIComponent(name) + '/' + action,
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     if (!r.ok) throw new Error(explain(r.status, await r.text()));
+    if (action === 'stop-requeue') {          // say so at once; the queue's own note follows
+      const job = (await r.json().catch(() => ({}))).job || 'the job';
+      errors.set(name, { state, info: true, text: 'Stopping, then putting ' + job + ' back in the queue…' });
+    }
     if (action === 'set-ready') pending.set(name, Date.now() + 15000);
     if (action === 'not-ready') pending.delete(name);
   } catch (e) {

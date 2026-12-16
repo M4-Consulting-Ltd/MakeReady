@@ -354,6 +354,123 @@ def watchtower_post(path, body, timeout=TIMEOUT):
     return reply if isinstance(reply, dict) else {}
 
 
+# Stop a print and put its job back in Watchtower's queue. Watchtower's own page does this
+# in two steps: cancel the print, then press Retry on the cancelled job in its history
+# (POST /api/queue/job/{id}/retry). This does the same: it finds the job Watchtower has
+# running on the printer, cancels the print with the public API, waits for the printer to
+# stop, then asks for the retry. The waiting happens on the side; REQUEUE says how each
+# one is going, for the page and the displays.
+PRINTING_PATH = "/api/queue?status=printing&limit=100"
+REQUEUE = {}                     # printer -> {"state", "job", "error", "at"}
+REQUEUE_SHOWN = 300              # seconds a finished or failed one stays on show
+DISPLAY_NOTES = {}               # printer -> (why its display's request was refused, until)
+
+
+def printing_job(printer):
+    """The job in Watchtower's queue that is running on the named printer, or None."""
+    table = printer_table()
+    queue = _unwrap(json.loads(cam_fetch(PRINTING_PATH)))
+    for j in (queue.get("jobs") or []) if isinstance(queue, dict) else []:
+        if not isinstance(j, dict) or j.get("id") is None:
+            continue
+        if str(j.get("status") or "printing").lower() != "printing":
+            continue
+        who = j.get("printer_name") or j.get("printer_id") or j.get("printer")
+        if who and ((table.get(str(who)) or {}).get("name") or str(who)) == printer:
+            return j
+    return None
+
+
+def _requeue(printer, job_id, **change):
+    with LOCK:
+        REQUEUE.setdefault(printer, {}).update(change, at=time.time())
+
+
+def _requeue_after_stop(printer, job_id):
+    """Wait for the printer to stop, then have Watchtower queue the job again."""
+    deadline = time.time() + 90
+    while time.time() < deadline:                    # the printer takes a moment to stop
+        time.sleep(3)
+        if not _printer_now(printer).get("busy"):
+            break
+    else:
+        return _requeue(printer, job_id, state="failed", error=(
+            "The printer hasn't stopped, so the job was not put back in the queue. "
+            "Use Retry on it in Watchtower once it has."))
+    reason = ""
+    for _ in range(6):                               # Watchtower takes a moment to file it
+        time.sleep(3)
+        try:
+            reply = watchtower_post("/api/queue/job/%s/retry" % urllib.parse.quote(str(job_id), safe=""),
+                                    {"reassociate_orders": True, "reset_quantity": False})
+            if reply.get("success") is not False and not reply.get("error"):
+                with CAM_LOCK:
+                    CAM["queue_at"] = 0              # show it in the queue straight away
+                return _requeue(printer, job_id, state="done", error="")
+            reason = str(reply.get("error") or reply.get("message") or "")
+        except urllib.error.HTTPError as e:
+            try:
+                got = json.loads(e.read() or b"{}")
+                reason = str(got.get("error") or got.get("message") or "") or "HTTP %d" % e.code
+            except Exception:
+                reason = "HTTP %d" % e.code
+        except Exception as e:
+            reason = str(getattr(e, "reason", None) or e)
+    _requeue(printer, job_id, state="failed", error=(
+        "The print was stopped, but Watchtower didn't put the job back in the queue%s. "
+        "Use Retry on it in Watchtower's queue history." % (": " + reason[:120] if reason else "")))
+
+
+def stop_requeue(printer):
+    """(status, body): cancel the print on a printer and queue its job again."""
+    if not (all(cam_creds()) and root_url()):
+        return 400, {"error": "Stop and re-queue needs the Watchtower login in Settings."}
+    now = _printer_now(printer)
+    if not now.get("online") or not now.get("busy"):
+        return 409, {"error": "%s isn't printing." % printer}
+    with LOCK:
+        if (REQUEUE.get(printer) or {}).get("state") == "stopping":
+            return 409, {"error": "%s is already being stopped." % printer}
+    try:
+        job = printing_job(printer)
+    except Exception as e:
+        return 502, {"error": "Couldn't read Watchtower's queue: %s. Nothing was stopped."
+                              % (getattr(e, "reason", None) or e)}
+    if not job:
+        # Nothing to put back: don't stop a print that would then simply be lost.
+        return 409, {"short": "Not one of Watchtower's jobs",
+                     "error": "Watchtower's queue has no job running on %s (it may have been "
+                              "started from the printer or the slicer), so there is nothing "
+                              "to put back. Nothing was stopped." % printer}
+    md = job.get("metadata") if isinstance(job.get("metadata"), dict) else {}
+    name = _job_name(job, md)
+    status, body, _ra = upstream("POST", "/printers/%s/commands"
+                                 % urllib.parse.quote(printer, safe=""), COMMANDS["stop"])
+    if status >= 300:
+        try:
+            why = json.loads(body).get("error") or ""
+        except Exception:
+            why = ""
+        return status, {"error": "Watchtower wouldn't stop the print%s. The job was left alone."
+                                 % (": " + str(why)[:160] if why else "")}
+    _requeue(printer, job["id"], state="stopping", job=name, error="")
+    with LOCK:
+        PRINTERS["at"] = 0
+    threading.Thread(target=_requeue_after_stop, daemon=True, args=(printer, job["id"])).start()
+    return 200, {"ok": True, "job": name}
+
+
+def requeue_notes():
+    """{printer: {"state", "job", "error"}} for stop-and-re-queues under way or just over."""
+    now = time.time()
+    with LOCK:
+        for k in [k for k, v in REQUEUE.items()
+                  if v.get("state") != "stopping" and now - v.get("at", 0) > REQUEUE_SHOWN]:
+            del REQUEUE[k]
+        return {k: {"state": v.get("state"), "job": v.get("job", ""), "error": v.get("error", "")}
+                for k, v in REQUEUE.items()}
+
+
 def queue_next(job_id):
     """(status, body): move a waiting job to the top of Watchtower's queue, so it is the
     next one sent out. Jobs queued together (plates of one file) move together."""
@@ -2427,6 +2544,7 @@ def display_summary(name, max_jobs=8):
            "resume": False,                               # offer "Resume" (paused)
            "undo": False,                                 # offer "Not ready" (takes Set Ready back)
            "reread": False, "rereading": False,           # offer "re-read the AMS"; one is running
+           "requeue": False,                              # offer "stop and re-queue"
            "queue": [], "more": 0,                        # second page: waiting jobs
            "jobs": [], "jmore": 0}                        # the same, longer, with each job's filaments
     printers, err = printers_cached()
@@ -2530,6 +2648,19 @@ def display_summary(name, max_jobs=8):
     # Ready with no job on its way yet: Set Ready can still be taken back.
     out["undo"] = bool(state == "ready" and not got and all(cam_creds()) and root_url())
     out["resume"] = state == "paused"
+    # Printing or paused, with the Watchtower login: offer to stop and queue the job again.
+    out["requeue"] = bool(state in ("printing", "paused") and all(cam_creds()) and root_url())
+    note = requeue_notes().get(name)
+    with LOCK:
+        refused = DISPLAY_NOTES.get(name)
+    if refused and time.time() < refused[1] and state in ("printing", "paused"):
+        out.update(head="Nothing was stopped:", good=False, job=refused[0], fil=[])
+    if note and note["state"] == "stopping":
+        out["requeue"] = False
+        out["sub"] = "Stopping, then re-queueing"
+    elif note and not out["warn"] and state not in ("printing", "paused"):
+        out["warn"] = ("Re-queued: %s" % note["job"] if note["state"] == "done"
+                       else "Not re-queued: use Retry in Watchtower")
     # Idle, with the Watchtower login: offer to re-read the AMS (as the page's button does).
     with LOCK:
         out["rereading"] = name in REREAD_BUSY
@@ -2974,7 +3105,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps(public_config()).encode())
         elif path == "/api/queue":
             fresh = "fresh=1" in self.path.partition("?")[2].split("&")
-            self.send(200, json.dumps(queue_data(fresh)).encode())
+            self.send(200, json.dumps(dict(queue_data(fresh), requeue=requeue_notes())).encode())
         elif path == "/api/cameras":
             streams, err = cam_streams()
             self.send(200, json.dumps({"enabled": all(cam_creds()), "error": err,
@@ -3055,6 +3186,20 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 PRINTERS["at"] = 0                           # show the new state straight away
             self.send(status, body or b"{}", retry_after=ra)
+            return
+        if parts == ["", "api", "display", "stop-requeue"]:
+            # From a printer display: stop its own printer's print and queue the job again.
+            name = display_printer(self.headers)
+            if name is None:
+                self.send(401, b'{"error":"Unknown display token"}')
+                return
+            status, out = stop_requeue(name)
+            if status != 200:
+                # A display can't show the reply, so its next summaries say why for a minute.
+                with LOCK:
+                    DISPLAY_NOTES[name] = (out.get("short") or "See the MakeReady page",
+                                           time.time() + 60)
+            self.send(status, json.dumps(out).encode())
             return
         if parts == ["", "api", "display", "next"]:
             # From a printer display: put one of the jobs on its own list at the top of
@@ -3203,6 +3348,11 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 5 and parts[:3] == ["", "api", "printers"] and parts[3] \
                 and parts[4] == "not-ready":
             status, out = set_not_ready(urllib.parse.unquote(parts[3]))
+            self.send(status, json.dumps(out).encode())
+            return
+        if len(parts) == 5 and parts[:3] == ["", "api", "printers"] and parts[3] \
+                and parts[4] == "stop-requeue":
+            status, out = stop_requeue(urllib.parse.unquote(parts[3]))
             self.send(status, json.dumps(out).encode())
             return
         # /api/printers/{name}/<one of COMMANDS> ; {name} arrives URL-encoded
