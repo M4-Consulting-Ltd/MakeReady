@@ -67,6 +67,16 @@ ota:
   - platform: http_request
     on_begin:
       - globals.set: {id: g_updating, value: "true"}
+      # The download is encrypted, which needs a good stretch of free memory: give back
+      # what the pictures hold (they are fetched again after the restart).
+      - lambda: |-
+          std::vector<uint16_t>().swap(id(g_thumb));
+          std::vector<uint16_t>().swap(id(g_jthumb));
+          id(g_thumb_id) = "";
+          id(g_jthumb_job) = 0;
+          ESP_LOGI("update", "Starting: %u bytes free, largest block %u",
+                   (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                   (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
       - component.update: screen
     on_error:
       - globals.set: {id: g_updating, value: "false"}
@@ -98,7 +108,7 @@ captive_portal:
 
 http_request:
   verify_ssl: true                     # for the firmware download; the MakeReady page is plain http
-  timeout: 8s
+  timeout: 12s                         # the firmware download stalls for a few seconds at times
   # GitHub's download links answer with a redirect whose headers run to several thousand
   # characters; with the default 512 the update check fails before it starts.
   buffer_size_rx: 8192
@@ -548,15 +558,16 @@ script:
                         if (parsed && id(g_push) && !id(g_updating) &&
                             (id(g_push_at) == 0 || millis() - id(g_push_at) > 60000)) {
                           id(g_push_at) = millis();
-                          if (id(fw_update).state == update::UPDATE_STATE_AVAILABLE) id(fw_update).perform(false);
-                          else id(fw_update).check();
+                          id(start_update).execute();     // once this reply has been let go
                         }
                         // The print's picture: drop it when there is none, fetch a new one.
                         if (parsed && id(g_thumb_want).empty() && !id(g_thumb_id).empty()) {
                           id(g_thumb_id) = "";
                           std::vector<uint16_t>().swap(id(g_thumb));     // give the memory back
                         }
-                        if (parsed && !id(g_thumb_want).empty() && id(g_thumb_want) != id(g_thumb_id))
+                        // (Not while an update is wanted: that needs the memory more.)
+                        if (parsed && !id(g_thumb_want).empty() && id(g_thumb_want) != id(g_thumb_id)
+                            && !id(g_push) && !id(g_updating))
                           id(fetch_thumb).execute();
                     - component.update: screen
                 on_error:
@@ -565,6 +576,25 @@ script:
                         id(g_ok) = false;
                         id(g_error) = "Can't reach server";
                     - component.update: screen
+
+  # Install the update the last check found, or go and look for one. Run a moment after
+  # the server's reply asked for it, so that reply's memory is free again, and with the
+  # pictures given back: the encrypted download needs a good stretch of free memory, and
+  # fails to connect, or stalls part-way, without it.
+  - id: start_update
+    mode: single
+    then:
+      - delay: 500ms
+      - lambda: |-
+          std::vector<uint16_t>().swap(id(g_thumb));
+          std::vector<uint16_t>().swap(id(g_jthumb));
+          id(g_thumb_id) = "";
+          id(g_jthumb_job) = 0;
+          ESP_LOGI("update", "Asked to update: %u bytes free, largest block %u",
+                   (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                   (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+          if (id(fw_update).state == update::UPDATE_STATE_AVAILABLE) id(fw_update).perform(false);
+          else id(fw_update).check();
 
   # Fetch the picture of what is printing: base64 text of 96 x 96 pixels, two bytes each.
   - id: fetch_thumb
@@ -929,7 +959,7 @@ display:
           it.print(312, 68, id(f_small), MUTED, TextAlign::TOP_RIGHT, where.c_str());
           // Its picture, at the right, once fetched. Asked for once when the job is opened.
           int jid = id(g_q_id)[s];
-          if (id(g_q_pic)[s] && jid > 0 && id(g_jthumb_req) != jid) {
+          if (id(g_q_pic)[s] && jid > 0 && id(g_jthumb_req) != jid && !id(g_push) && !id(g_updating)) {
             id(g_jthumb_req) = jid;
             id(g_url_jthumb) = id(g_base) + "/api/display/job-thumb?id=" + std::to_string(jid);
             id(fetch_jthumb).execute();
