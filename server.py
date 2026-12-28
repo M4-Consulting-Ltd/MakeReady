@@ -555,7 +555,9 @@ def cam_streams():
 # for a minute before trying again.
 DIRECT_PORT = int(os.environ.get("PRINTER_CAMERA_PORT") or 6000)
 RTSP_PORT = int(os.environ.get("PRINTER_RTSP_PORT") or 322)
-RTSP_MODELS = ("x1", "x1e", "p2s", "h2d", "h2s", "h2c", "x2d")
+# Pictures a second taken from a printer's video. More is smoother and costs more
+# processor time on the server, for each printer being looked at.
+CAMERA_FPS = max(1, min(15, int(os.environ.get("PRINTER_CAMERA_FPS") or 5)))
 FFMPEG = shutil.which("ffmpeg")
 DIRECT_IDLE = 20                 # seconds without a request before the connection is dropped
 DIRECT_FRESH = 6                 # seconds a direct picture counts as current
@@ -572,12 +574,31 @@ def direct_target(printer):
     t = fw_targets().get(printer)
     if not t or not t["bambu"] or not t["host"]:
         return None
-    family = model_family(t["model"], "bambu")
-    if family in ("p1", "a1", "a1mini"):
+    # Every Bambu printer but the P1 and A1 sends video, newer models included.
+    if model_family(t["model"], "bambu") in ("p1", "a1", "a1mini"):
         return "jpeg", t["host"], code
-    if family in RTSP_MODELS and FFMPEG:
-        return "rtsp", t["host"], code
-    return None
+    return ("rtsp", t["host"], code) if FFMPEG else None
+
+
+def direct_why_not(printer):
+    """Why the named printer's pictures are not coming straight from it, in a few words;
+    "" if they are, or could be."""
+    if not printer_codes().get(printer):
+        return "its access code hasn't been set (Settings, Printer firmware)"
+    t = fw_targets().get(printer)
+    if not t:
+        return "Watchtower gave no details for it"
+    if not t["bambu"]:
+        return "only Bambu printers can be read directly"
+    if not t["host"]:
+        return "Watchtower has no address for it"
+    if not direct_target(printer):
+        return "ffmpeg isn't installed"
+    with CAM_LOCK:
+        d = DIRECT.get(printer) or {}
+        if d.get("error") and time.time() < d.get("retry_at", 0):
+            return "the printer couldn't be read: %s" % d["error"]
+    return ""
 
 
 def _read_exact(sock, size):
@@ -591,11 +612,11 @@ def _read_exact(sock, size):
 
 
 def _ffmpeg_args(url):
-    """ffmpeg's arguments for turning a printer's video into a JPEG a second on stdout.
-    Only key frames are decoded, which keeps the work small."""
+    """ffmpeg's arguments for turning a printer's video into JPEGs on stdout, CAMERA_FPS a
+    second, as they happen (no buffering up)."""
     return [FFMPEG, "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
-            "-skip_frame", "nokey", "-i", url, "-an",
-            "-vf", "fps=1,scale='min(1280,iw)':-2", "-q:v", "5",
+            "-fflags", "nobuffer", "-flags", "low_delay", "-i", url, "-an",
+            "-vf", "fps=%d,scale='min(1280,iw)':-2" % CAMERA_FPS, "-q:v", "6",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
 
 
@@ -639,7 +660,8 @@ def _rtsp_reader(printer, host, code):
     except Exception as e:
         time.sleep(0.2)                              # let ffmpeg's own words arrive
         # Never repeat the address ffmpeg was given: it carries the access code.
-        words = "; ".join(w for w in said if "rtsps://" not in w)[:160]
+        words = "; ".join(dict.fromkeys(re.sub(r"^\[[^\]]*\]\s*", "", w).split(": ", 1)[-1]
+                                        for w in said if "rtsps://" not in w))[:160]
         error = words or str(getattr(e, "strerror", None) or e) or e.__class__.__name__
     finally:
         if proc:
@@ -719,9 +741,23 @@ def direct_cameras():
         return sorted(k for k, d in DIRECT.items() if d["jpeg"] and now - d["at"] < 30)
 
 
-def cam_frame(printer):
-    """One JPEG for a printer, or None."""
+def cam_picture(printer, after=0.0):
+    """(jpeg, source, taken) for a printer: source is "direct" or "watchtower", taken when
+    a direct picture arrived, in whole milliseconds (0 otherwise). jpeg is b"" when the
+    newest direct picture is no newer than `after`, the one the page already has; None
+    when there is no picture."""
     jpeg = direct_frame(printer)
+    if jpeg:
+        with CAM_LOCK:
+            at = int(DIRECT[printer]["at"] * 1000)
+        return (b"" if after and at <= after else jpeg), "direct", at
+    jpeg = cam_frame(printer, direct=False)
+    return jpeg, "watchtower", 0
+
+
+def cam_frame(printer, direct=True):
+    """One JPEG for a printer, or None."""
+    jpeg = direct_frame(printer) if direct else None
     if jpeg:
         return jpeg
     stream = cam_streams()[0].get(printer)
@@ -3197,7 +3233,8 @@ ICONS = {path: base64.b64decode(data) for path, data in ICONS.items()}
 class Handler(BaseHTTPRequestHandler):
     server_version = "MakeReady/1.0"
 
-    def send(self, status, body, ctype="application/json", retry_after=None, cookie=None):
+    def send(self, status, body, ctype="application/json", retry_after=None, cookie=None,
+             extra=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -3207,6 +3244,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
         if retry_after:
             self.send_header("Retry-After", retry_after)
         if cookie:
@@ -3303,13 +3342,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps({"enabled": all(cam_creds()),
                                        "error": "" if own and not streams else err,
                                        "printers": sorted(set(streams) | set(own)),
-                                       "direct": direct_cameras()}).encode())
+                                       "direct": direct_cameras(),
+                                       # why the others come through Watchtower
+                                       "why": {n: direct_why_not(n)
+                                               for n in set(streams) | set(own)
+                                               if direct_why_not(n)}}).encode())
         elif path.startswith("/api/camera/"):
-            jpeg = cam_frame(urllib.parse.unquote(path[len("/api/camera/"):]))
-            if jpeg:
-                self.send(200, jpeg, "image/jpeg")
-            else:
+            # ?after=<time> is the picture the page already has: nothing is sent back
+            # (204) until there is a newer one, so a page can ask often and cheaply.
+            try:
+                after = int(urllib.parse.parse_qs(self.path.partition("?")[2]).get("after", ["0"])[0])
+            except ValueError:
+                after = 0
+            name = urllib.parse.unquote(path[len("/api/camera/"):])
+            jpeg, source, taken = cam_picture(name, after)
+            # Why a picture isn't the printer's own, for the page's tooltip.
+            why = "" if source == "direct" else direct_why_not(name)
+            if jpeg is None:
                 self.send(404, b'{"error":"No camera frame"}')
+            else:
+                self.send(200 if jpeg else 204, jpeg, "image/jpeg",
+                          extra={"X-Camera-Source": source, "X-Camera-Taken": str(taken),
+                                 "X-Camera-Why": re.sub(r"[^ -~]", "?", why)[:300]})
         elif path == "/api/printers":
             status, body, ra = upstream("GET", "/printers")
             if status == 200:

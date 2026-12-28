@@ -188,23 +188,29 @@ waiting, e.g. `(2) MakeReady`.
 ### Cameras
 
 With the Watchtower login set, each card shows a snapshot that refreshes every 5 seconds
-(a still image, not live video). A camera named "chamber" is preferred when a printer
+(a still image, not live video; see below for live pictures). A camera named "chamber" is preferred when a printer
 has several; printers with no online camera show no picture.
 
-**Straight from the printer.** The pictures normally come through Watchtower. For a
-Bambu printer whose access code has been entered (**Settings → Printer firmware → Set
-access code**), MakeReady reads the camera from the printer itself instead:
+**Live, straight from the printer.** The pictures normally come through Watchtower, as
+stills every five seconds. For a Bambu printer whose access code has been entered
+(**Settings → Printer firmware → Set access code**), MakeReady reads the camera from
+the printer itself and the page shows it as it moves:
 
-- **P1 and A1** printers send pictures (port 6000), read as they are.
-- **X1, X2, H2 and P2** printers send video (port 322), read with ffmpeg, which is in
-  the Docker image. Only the key frames are decoded, for one picture a second. On an X1
-  the printer's own **LAN Mode Liveview** setting has to be on. Run outside Docker
-  without ffmpeg installed, these printers stay with Watchtower.
+- **P1 and A1** printers send about one picture a second (port 6000): that is as fast
+  as those cameras go.
+- **Every other Bambu printer** (X1, X2, H2, P2 and newer) sends video (port 322), read
+  with ffmpeg, which is in the Docker image, at five pictures a second. Set
+  `PRINTER_CAMERA_FPS` (1 to 15) for more or fewer: more is smoother and costs the
+  server more processor time for each printer being watched. On an X1 the printer's
+  own **LAN Mode Liveview** setting has to be on. Run outside Docker without ffmpeg
+  installed, these printers stay with Watchtower.
 
 There is one connection per printer while a page is showing it, dropped 20 seconds
-after the last look. Hovering over a picture says which source it has. If the printer
-can't be read (wrong code, unreachable from the server), Watchtower's picture is used
-and the printer is tried again a minute later.
+after the last look. **Hover over a picture** to see where it comes from: "Live from
+the printer", or "Picture from Watchtower" with the reason the printer isn't being
+read (no access code set, or what went wrong). After a failure Watchtower's picture is
+used and the printer is tried again a minute later. The server must be able to reach
+the printers on those ports.
 
 ### Loaded filament and waiting jobs
 

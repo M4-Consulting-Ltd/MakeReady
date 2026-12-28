@@ -875,17 +875,51 @@ async function send(name, action) {
 }
 
 // ---- Cameras: one snapshot per printer, refreshed with the printer list ----
-let camPrinters = new Set(), camDirect = new Set(), camsAt = 0;
-const camBusy = new Set(), camFails = new Map();
+let camPrinters = new Set(), camWhy = {}, camsAt = 0;
+// Per printer: when its picture was taken (direct ones), where it came from, and when to
+// ask again. Pictures read straight from the printer are asked for several times a
+// second (the server answers "nothing new" until there is one), which is what makes them
+// move; Watchtower's are stills, fetched every five seconds.
+const camState = new Map();
+const CAM_LIVE_MS = 200, CAM_STILL_MS = 5000;
 
 async function loadCams() {
   camsAt = Date.now();
   try {
     const c = await (await fetch('api/cameras', { cache: 'no-store' })).json();
     camPrinters = new Set(c.printers || []);
-    camDirect = new Set(c.direct || []);
+    camWhy = c.why || {};
     document.getElementById('camnote').textContent = c.error || '';
   } catch { /* keep the last list; the printer poll reports a dead server */ }
+}
+
+async function loadCam(name, img) {
+  const st = camState.get(name) || { taken: 0, source: '', busy: false, next: 0, fails: 0, url: '' };
+  camState.set(name, st);
+  if (st.busy || Date.now() < st.next) return;
+  st.busy = true;
+  try {
+    const r = await fetch('api/camera/' + encodeURIComponent(name) + '?after=' + st.taken, { cache: 'no-store' });
+    if (r.status !== 200 && r.status !== 204) throw new Error('no picture');
+    st.source = r.headers.get('X-Camera-Source') || '';
+    if (r.status === 200) {
+      const url = URL.createObjectURL(await r.blob()), old = st.url;
+      st.taken = +r.headers.get('X-Camera-Taken') || 0;
+      st.url = url;
+      img.onload = () => { if (old) URL.revokeObjectURL(old); };
+      img.src = url;
+      img.hidden = false;
+    }
+    st.fails = 0;
+    // Hovering says where the picture comes from and, if not the printer, why not.
+    img.title = st.source === 'direct' ? 'Live from the printer'
+      : 'Picture from Watchtower' + ((r.headers.get('X-Camera-Why') || camWhy[name]) ? ': ' + (r.headers.get('X-Camera-Why') || camWhy[name]) : '');
+    st.next = Date.now() + (st.source === 'direct' ? CAM_LIVE_MS : CAM_STILL_MS);
+  } catch {
+    if (++st.fails >= 3) img.hidden = true;
+    st.next = Date.now() + CAM_STILL_MS;
+  }
+  st.busy = false;
 }
 
 async function refreshCams() {
@@ -893,18 +927,16 @@ async function refreshCams() {
   for (const [name, c] of cards) {
     const img = c.el.querySelector('.cam');
     if (!camPrinters.has(name)) { img.hidden = true; continue; }
-    if (camBusy.has(name)) continue;            // previous frame still loading
-    camBusy.add(name);
-    const next = new Image();                   // load off-screen, then swap: no flicker
-    // Hovering says where the picture comes from: the printer itself, or Watchtower.
-    img.title = camDirect.has(name) ? 'Picture straight from the printer' : 'Picture from Watchtower';
-    next.onload = () => { img.src = next.src; img.hidden = false;
-                          camFails.delete(name); camBusy.delete(name); };
-    next.onerror = () => { const n = (camFails.get(name) || 0) + 1; camFails.set(name, n);
-                           if (n >= 3) img.hidden = true; camBusy.delete(name); };
-    next.src = 'api/camera/' + encodeURIComponent(name) + '?t=' + Date.now();
+    loadCam(name, img);
   }
 }
+// Between the page's own refreshes, keep the live pictures moving (not in a hidden tab).
+setInterval(() => {
+  if (document.hidden) return;
+  for (const [name, c] of cards)
+    if (camPrinters.has(name) && (camState.get(name) || {}).source === 'direct')
+      loadCam(name, c.el.querySelector('.cam'));
+}, CAM_LIVE_MS);
 
 // ---- Queue and filament: what each waiting job needs and what each printer has loaded ----
 let queueAt = 0, queueBusy = false;
@@ -1460,7 +1492,7 @@ $('settings-form').addEventListener('submit', async e => {
     dlg.close();
     grid.innerHTML = '<p class="empty">Loading printers…</p>';
     cards.clear(); pending.clear(); errors.clear(); lastPrinters = [];
-    camsAt = 0; camFails.clear(); queueAt = 0;
+    camsAt = 0; camState.clear(); queueAt = 0;
     document.getElementById('summary').textContent = '';
     refresh();
   } catch (err) {
