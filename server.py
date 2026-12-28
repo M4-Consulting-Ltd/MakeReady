@@ -614,7 +614,7 @@ def _read_exact(sock, size):
 def _ffmpeg_args(url):
     """ffmpeg's arguments for turning a printer's video into JPEGs on stdout, CAMERA_FPS a
     second, as they happen (no buffering up)."""
-    return [FFMPEG, "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
+    return [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "verbose", "-rtsp_transport", "tcp",
             "-fflags", "nobuffer", "-flags", "low_delay", "-i", url, "-an",
             "-vf", "fps=%d,scale='min(1280,iw)':-2" % CAMERA_FPS, "-q:v", "6",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
@@ -625,15 +625,25 @@ def _rtsp_reader(printer, host, code):
     import select
     error, proc, said = "", None, []
     try:
-        url = "rtsps://bblp:%s@%s:%d/streaming/live/1" % (
-            urllib.parse.quote(code, safe=""), host, RTSP_PORT)
+        # Where Watchtower is told the camera is, if it says; else Bambu's usual place.
+        cam = (fw_targets().get(printer) or {}).get("cam") or {}
+        scheme = cam.get("protocol") if cam.get("protocol") in ("rtsp", "rtsps") else "rtsps"
+        port = cam["port"] if isinstance(cam.get("port"), int) and 0 < cam["port"] < 65536 \
+            and not os.environ.get("PRINTER_RTSP_PORT") else RTSP_PORT
+        path = cam["path"] if str(cam.get("path") or "").startswith("/") else "/streaming/live/1"
+        where = "%s://%s:%d%s" % (scheme, host, port, path)
+        secret = urllib.parse.quote(code, safe="")
+        url = "%s://bblp:%s@%s:%d%s" % (scheme, secret, host, port, path)
         proc = subprocess.Popen(_ffmpeg_args(url), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-        def listen():                               # keep the end of what ffmpeg complains of
+        def listen():                               # keep the end of what ffmpeg says
             for line in proc.stderr:
-                said.append(line.decode("utf-8", "replace").strip())
-                del said[:-3]
+                text = line.decode("utf-8", "replace").strip()
+                for hide in {secret, code}:          # never keep the access code
+                    text = text.replace(hide, "<code>")
+                said.append(text)
+                del said[:-25]
         threading.Thread(target=listen, daemon=True).start()
         out, buf = proc.stdout.fileno(), b""
         while True:
@@ -659,10 +669,16 @@ def _rtsp_reader(printer, host, code):
                     return
     except Exception as e:
         time.sleep(0.2)                              # let ffmpeg's own words arrive
-        # Never repeat the address ffmpeg was given: it carries the access code.
-        words = "; ".join(dict.fromkeys(re.sub(r"^\[[^\]]*\]\s*", "", w).split(": ", 1)[-1]
-                                        for w in said if "rtsps://" not in w))[:160]
-        error = words or str(getattr(e, "strerror", None) or e) or e.__class__.__name__
+        # The lines that say what went wrong, for the page; everything, for the log.
+        bad = [re.sub(r"^\[[^\]]*\]\s*", "", w) for w in said
+               if "://" not in w
+               and re.search(r"error|fail|refus|unauthor|denied|timed? ?out|not found|invalid| 4\d\d ",
+                             w, re.I)]
+        error = ("; ".join(dict.fromkeys(bad[-3:]))[:200]
+                 or str(getattr(e, "strerror", None) or e) or e.__class__.__name__)
+        print("Camera of %s at %s could not be read. ffmpeg said:\n  %s"
+              % (printer, locals().get("where", host), "\n  ".join(said) or "(nothing)"),
+              file=sys.stderr)
     finally:
         if proc:
             proc.kill()
@@ -2588,7 +2604,13 @@ def fw_targets():
                 "host": str(p.get("ip_address") or mqtt.get("broker") or "").strip(),
                 "code": "" if "*" in theirs else theirs,
                 "model": str(p.get("model") or ""),
-                "bambu": "bambu" in kind or not kind.strip()}
+                "bambu": "bambu" in kind or not kind.strip(),
+                # how Watchtower itself is told to reach the camera (no secrets here)
+                "cam": next(({"protocol": str(c.get("protocol") or "").lower(),
+                              "port": c.get("port"), "path": str(c.get("path") or "")}
+                             for c in sorted(cams, key=lambda c: "chamber" not in
+                                             str(c.get("name") or "").lower())
+                             if c.get("enabled", True)), {})}
     except Exception:
         pass
     with FW_LOCK:
