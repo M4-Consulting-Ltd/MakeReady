@@ -875,7 +875,7 @@ async function send(name, action) {
 }
 
 // ---- Cameras: one snapshot per printer, refreshed with the printer list ----
-let camPrinters = new Set(), camsAt = 0;
+let camPrinters = new Set(), camDirect = new Set(), camsAt = 0;
 const camBusy = new Set(), camFails = new Map();
 
 async function loadCams() {
@@ -883,6 +883,7 @@ async function loadCams() {
   try {
     const c = await (await fetch('api/cameras', { cache: 'no-store' })).json();
     camPrinters = new Set(c.printers || []);
+    camDirect = new Set(c.direct || []);
     document.getElementById('camnote').textContent = c.error || '';
   } catch { /* keep the last list; the printer poll reports a dead server */ }
 }
@@ -895,6 +896,8 @@ async function refreshCams() {
     if (camBusy.has(name)) continue;            // previous frame still loading
     camBusy.add(name);
     const next = new Image();                   // load off-screen, then swap: no flicker
+    // Hovering says where the picture comes from: the printer itself, or Watchtower.
+    img.title = camDirect.has(name) ? 'Picture straight from the printer' : 'Picture from Watchtower';
     next.onload = () => { img.src = next.src; img.hidden = false;
                           camFails.delete(name); camBusy.delete(name); };
     next.onerror = () => { const n = (camFails.get(name) || 0) + 1; camFails.set(name, n);
@@ -1102,9 +1105,11 @@ async function printNext(job, btn) {
   try {
     const r = await fetch('api/queue/' + encodeURIComponent(job.id) + '/next',
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error) || 'Watchtower returned HTTP ' + r.status + '.');
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(out.error || 'Watchtower returned HTTP ' + r.status + '.');
     queueAt = 0;
     await refreshQueue(true);
+    if (out.note) ask(job.name, out.note, 'OK', 'Close');
   } catch (e) {
     btn.disabled = false; btn.textContent = 'Print this next';
     btn.after(el('div', 'reason', e instanceof TypeError ? "Can't reach the MakeReady server." : e.message));
