@@ -54,6 +54,7 @@ import re
 import secrets
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -484,8 +485,11 @@ def queue_next(job_id):
         target = next((j for j in jobs if str(j["id"]) == str(job_id)), None)
         if target is None:
             return 404, {"error": "That job is no longer waiting."}
+        # The chosen job goes first, then the others queued with it (the other plates of
+        # its file), then everything else.
         group = target.get("row_group")
-        first = [j for j in jobs if j is target or (group and j.get("row_group") == group)]
+        first = [target] + [j for j in jobs if j is not target and group
+                            and j.get("row_group") == group]
         rest = [j for j in jobs if j not in first]
         order = [j["id"] for j in first + rest]
         if order != [j["id"] for j in jobs]:
@@ -499,6 +503,11 @@ def queue_next(job_id):
         return 502, {"error": "Couldn't reach Watchtower: %s." % (getattr(e, "reason", None) or e)}
     with CAM_LOCK:
         CAM["queue_at"] = 0                       # show the new order straight away
+    if str(target.get("status") or "").lower() == "held":
+        # Watchtower keeps a held job back whatever its place in the queue.
+        return 200, {"ok": True, "held": True,
+                     "note": "Moved to the top, but Watchtower is holding this job, so it "
+                             "won't start until it is released there."}
     return 200, {"ok": True}
 
 
@@ -534,8 +543,114 @@ def cam_streams():
         return {}, err
 
 
+# Pictures straight from the printer, where that can be done. Bambu's P1 and A1 printers
+# serve their camera as a run of JPEGs on port 6000 (TLS, logged in with the access code),
+# about one a second, which needs nothing but a socket. Their X1, X2, H2 and P2 printers
+# serve video (RTSP) instead, which would need a video decoder, so those still come through
+# Watchtower. A printer is read directly once its access code has been entered (in the
+# printer firmware dialog); if that fails, Watchtower's picture is used for a minute before
+# trying again.
+DIRECT_PORT = int(os.environ.get("PRINTER_CAMERA_PORT") or 6000)
+DIRECT_IDLE = 20                 # seconds without a request before the connection is dropped
+DIRECT_FRESH = 6                 # seconds a direct picture counts as current
+DIRECT_RETRY = 60                # seconds to leave a printer alone after a failure
+DIRECT = {}                      # printer -> {"at", "jpeg", "want", "running", "retry_at", "error"}
+
+
+def direct_target(printer):
+    """(host, access code) if the named printer's camera can be read directly, else None."""
+    code = printer_codes().get(printer)
+    if not code:
+        return None
+    t = fw_targets().get(printer)
+    if not t or not t["bambu"] or not t["host"]:
+        return None
+    if model_family(t["model"], "bambu") not in ("p1", "a1", "a1mini"):
+        return None
+    return t["host"], code
+
+
+def _read_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(min(65536, size - len(data)))
+        if not chunk:
+            raise OSError("the printer closed the connection")
+        data += chunk
+    return bytes(data)
+
+
+def _direct_reader(printer, host, code):
+    """Keep the newest picture from a printer's camera for as long as somebody is looking."""
+    error = ""
+    try:
+        ctx = ssl.create_default_context()           # the printer's certificate is its own
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((host, DIRECT_PORT), timeout=8) as raw, \
+                ctx.wrap_socket(raw) as s:
+            s.settimeout(10)
+            s.sendall(struct.pack("<IIII", 0x40, 0x3000, 0, 0)
+                      + b"bblp".ljust(32, b"\0") + code.encode()[:32].ljust(32, b"\0"))
+            while True:
+                size = struct.unpack("<I", _read_exact(s, 16)[:4])[0]
+                if not 0 < size <= 4_000_000:
+                    raise OSError("unexpected reply")
+                jpeg = _read_exact(s, size)
+                with CAM_LOCK:
+                    d = DIRECT[printer]
+                    if jpeg[:2] == b"\xff\xd8":
+                        d.update(at=time.time(), jpeg=jpeg, error="")
+                    if time.time() - d["want"] > DIRECT_IDLE:
+                        return
+    except Exception as e:
+        error = str(getattr(e, "strerror", None) or e) or e.__class__.__name__
+    finally:
+        with CAM_LOCK:
+            d = DIRECT[printer]
+            d["running"] = False
+            if error:                                # most often a wrong access code
+                d.update(error=error, retry_at=time.time() + DIRECT_RETRY)
+
+
+def direct_frame(printer):
+    """A current JPEG straight from the printer, or None to fall back on Watchtower."""
+    target = direct_target(printer)
+    if not target:
+        return None
+    now = time.time()
+    with CAM_LOCK:
+        d = DIRECT.setdefault(printer, {"at": 0, "jpeg": None, "want": 0, "running": False,
+                                        "retry_at": 0, "error": ""})
+        d["want"] = now
+        if now < d["retry_at"]:
+            return None
+        if not d["running"]:
+            d["running"] = True
+            threading.Thread(target=_direct_reader, daemon=True, args=(printer,) + target).start()
+    deadline = now + 6                               # the first picture takes a moment
+    while time.time() < deadline:
+        with CAM_LOCK:
+            if d["jpeg"] and time.time() - d["at"] < DIRECT_FRESH:
+                return d["jpeg"]
+            if not d["running"]:
+                return None
+        time.sleep(0.1)
+    return None
+
+
+def direct_cameras():
+    """Names of the printers whose pictures are coming straight from the printer."""
+    now = time.time()
+    with CAM_LOCK:
+        return sorted(k for k, d in DIRECT.items() if d["jpeg"] and now - d["at"] < 30)
+
+
 def cam_frame(printer):
     """One JPEG for a printer, or None."""
+    jpeg = direct_frame(printer)
+    if jpeg:
+        return jpeg
     stream = cam_streams()[0].get(printer)
     if not stream:
         return None
@@ -2610,7 +2725,8 @@ def display_summary(name, max_jobs=8):
             "i": j.get("id"),                                # for "print this next"
             "p": bool(j.get("pic")),                         # has a picture to fetch
             # where the job stands: "Queued", "Assigned here", "Soft: P1S-3"
-            "a": "Queued" if not j.get("printer")
+            "a": "Held" if str(j.get("status") or "").lower() == "held"
+                 else "Queued" if not j.get("printer")
                  else ("Soft: here" if j.get("soft") else "Assigned here") if j["printer"] == name
                  else "Soft: %s" % j["printer"],
             "n": j["name"][:60],
@@ -3109,8 +3225,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps(dict(queue_data(fresh), requeue=requeue_notes())).encode())
         elif path == "/api/cameras":
             streams, err = cam_streams()
-            self.send(200, json.dumps({"enabled": all(cam_creds()), "error": err,
-                                       "printers": sorted(streams)}).encode())
+            # Printers read directly have a picture whether or not Watchtower lists one.
+            own = [n for n in printer_codes() if direct_target(n)]
+            self.send(200, json.dumps({"enabled": all(cam_creds()),
+                                       "error": "" if own and not streams else err,
+                                       "printers": sorted(set(streams) | set(own)),
+                                       "direct": direct_cameras()}).encode())
         elif path.startswith("/api/camera/"):
             jpeg = cam_frame(urllib.parse.unquote(path[len("/api/camera/"):]))
             if jpeg:

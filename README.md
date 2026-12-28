@@ -191,6 +191,15 @@ With the Watchtower login set, each card shows a snapshot that refreshes every 5
 (a still image, not live video). A camera named "chamber" is preferred when a printer
 has several; printers with no online camera show no picture.
 
+**Straight from the printer.** The pictures normally come through Watchtower. For a
+Bambu P1 or A1 printer whose access code has been entered (**Settings → Printer
+firmware → Set access code**), MakeReady reads the camera from the printer itself
+instead: one connection to the printer (port 6000) while a page is showing it, dropped
+20 seconds after the last look. Hovering over a picture says which source it has. If
+the printer can't be read (wrong code, unreachable from the server), Watchtower's
+picture is used and the printer is tried again a minute later. Bambu's X1, X2, H2 and
+P2 printers send video, not pictures, so theirs still come through Watchtower.
+
 ### Loaded filament and waiting jobs
 
 With the Watchtower login set:
@@ -221,8 +230,10 @@ With the Watchtower login set:
 
 Each job has a **Print this next** button, which moves it to the top of Watchtower's
 queue after a confirmation. Watchtower sends jobs out in queue order, so that job goes
-to the next suitable printer that is ready with its filament loaded. Plates queued
-together move together. It changes the order only: it doesn't pick the printer or start
+to the next suitable printer that is ready with its filament loaded. The plate you
+chose goes first, with the other plates of its file straight after it. If Watchtower is
+holding the job (plates it releases one at a time, for instance), it says so: moving a
+held job up doesn't release it. It changes the order only: it doesn't pick the printer or start
 anything by itself.
 
 Jobs for shop orders are listed first, then the rest; within each group, jobs that can't
@@ -558,9 +569,10 @@ all external contributors" on.
   `set_ready`, `resume`, `pause` and `cancel`, taking a Set Ready back, re-reading the
   tags of empty AMS slots, and moving a waiting job to the top of the queue, and only
   at the Watchtower address in Settings.
-- **Printer access codes:** the codes entered for sending firmware are kept in
+- **Printer access codes:** the codes entered in the firmware dialog are kept in
   `config.json` on the server (readable only by the account MakeReady runs as) and used
-  only to copy the file to that printer; the page can set them but never read them. The
+  only to copy firmware to that printer and to read its camera; the page can set them
+  but never read them. The
   printer's certificate can't be checked against its address, so the access code is what
   identifies it.
 - **Open without the password:** the home-screen icons and the page's name, and the
