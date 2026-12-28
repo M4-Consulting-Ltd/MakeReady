@@ -559,6 +559,23 @@ RTSP_PORT = int(os.environ.get("PRINTER_RTSP_PORT") or 322)
 # processor time on the server, for each printer being looked at.
 CAMERA_FPS = max(1, min(15, int(os.environ.get("PRINTER_CAMERA_FPS") or 5)))
 FFMPEG = shutil.which("ffmpeg")
+
+
+def _ffmpeg_tls_option():
+    """Newer ffmpeg checks a video server's certificate and refuses a printer's, which is
+    signed by the maker for the printer's serial number, not its address. Those versions
+    have an option to skip the check; older ones never checked and don't know the option."""
+    try:
+        out = subprocess.run([FFMPEG, "-hide_banner", "-h", "demuxer=rtsp"], capture_output=True,
+                             text=True, timeout=10).stdout
+        return ["-tls_verify", "0"] if "tls_verify" in out else []
+    except Exception:
+        return []
+
+
+# As with the file copy, the printer's certificate can't be checked against its address:
+# the access code is what identifies it.
+FFMPEG_TLS = _ffmpeg_tls_option() if FFMPEG else []
 DIRECT_IDLE = 20                 # seconds without a request before the connection is dropped
 DIRECT_FRESH = 6                 # seconds a direct picture counts as current
 DIRECT_RETRY = 60                # seconds to leave a printer alone after a failure
@@ -615,6 +632,7 @@ def _ffmpeg_args(url):
     """ffmpeg's arguments for turning a printer's video into JPEGs on stdout, CAMERA_FPS a
     second, as they happen (no buffering up)."""
     return [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "verbose", "-rtsp_transport", "tcp",
+            *FFMPEG_TLS,
             "-fflags", "nobuffer", "-flags", "low_delay", "-i", url, "-an",
             "-vf", "fps=%d,scale='min(1280,iw)':-2" % CAMERA_FPS, "-q:v", "6",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
