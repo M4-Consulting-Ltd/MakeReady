@@ -654,7 +654,9 @@ def _rtsp_reader(printer, host, code):
             host = cam["ip"]
         where = "%s://%s:%d%s" % (scheme, host, port, path)
         secret = urllib.parse.quote(code, safe="")
-        url = "%s://bblp:%s@%s:%d%s" % (scheme, secret, host, port, path)
+        user = cam["user"] if re.fullmatch(r"[0-9A-Za-z._\-]{1,64}", cam.get("user") or "") else "bblp"
+        where += " as " + user
+        url = "%s://%s:%s@%s:%d%s" % (scheme, user, secret, host, port, path)
         proc = subprocess.Popen(_ffmpeg_args(url), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -2622,13 +2624,16 @@ def fw_targets():
                          or next((c["access_code"] for c in cams if c.get("access_code")), "")
                          or "")
             found[str(p["name"])] = {
-                "host": str(p.get("ip_address") or mqtt.get("broker") or "").strip(),
+                # The address Watchtower's own connection to the printer uses comes first:
+                # that one is known to be current.
+                "host": str(mqtt.get("broker") or p.get("ip_address") or "").strip(),
                 "code": "" if "*" in theirs else theirs,
                 "model": str(p.get("model") or ""),
                 "bambu": "bambu" in kind or not kind.strip(),
                 # how Watchtower itself is told to reach the camera (no secrets here)
                 "cam": next(({"protocol": str(c.get("protocol") or "").lower(),
                               "ip": str(c.get("ip") or "").strip(),
+                              "user": str(c.get("username") or "").strip(),
                               "port": c.get("port"), "path": str(c.get("path") or "")}
                              for c in sorted(cams, key=lambda c: "chamber" not in
                                              str(c.get("name") or "").lower())
