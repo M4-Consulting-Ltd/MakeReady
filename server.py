@@ -649,6 +649,9 @@ def _rtsp_reader(printer, host, code):
         port = cam["port"] if isinstance(cam.get("port"), int) and 0 < cam["port"] < 65536 \
             and not os.environ.get("PRINTER_RTSP_PORT") else RTSP_PORT
         path = cam["path"] if str(cam.get("path") or "").startswith("/") else "/streaming/live/1"
+        # The camera's own address, when Watchtower holds one that differs from the printer's.
+        if re.fullmatch(r"[0-9A-Za-z.\-]{1,253}", cam.get("ip") or ""):
+            host = cam["ip"]
         where = "%s://%s:%d%s" % (scheme, host, port, path)
         secret = urllib.parse.quote(code, safe="")
         url = "%s://bblp:%s@%s:%d%s" % (scheme, secret, host, port, path)
@@ -2625,6 +2628,7 @@ def fw_targets():
                 "bambu": "bambu" in kind or not kind.strip(),
                 # how Watchtower itself is told to reach the camera (no secrets here)
                 "cam": next(({"protocol": str(c.get("protocol") or "").lower(),
+                              "ip": str(c.get("ip") or "").strip(),
                               "port": c.get("port"), "path": str(c.get("path") or "")}
                              for c in sorted(cams, key=lambda c: "chamber" not in
                                              str(c.get("name") or "").lower())
