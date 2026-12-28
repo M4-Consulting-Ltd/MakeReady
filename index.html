@@ -57,6 +57,7 @@
   .cam { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px;
          background: #000; display: block; }
   .cam[hidden] { display: none; }
+  .cam.turned { transform: rotate(180deg); }      /* a camera mounted upside down */
   [hidden] { display: none !important; }
   #camnote { max-width: var(--page); margin: -8px auto 10px; padding: 0 16px; font-size: 13px;
              color: var(--muted); }
@@ -318,6 +319,13 @@
       <small>Camera pictures, the waiting-jobs list and loaded filament aren't covered by
         the API key, so they need a Watchtower login. Leave the username blank for none.</small>
     </fieldset>
+    <fieldset id="cam2" hidden>
+      <legend>Second cameras</legend>
+      <div id="cam2-list"></div>
+      <small>A camera added to a printer in Watchtower (type External, a Tapo for example) is
+        shown in place of the printer's own. It is live when MakeReady can read it directly;
+        through Watchtower it is a still every few seconds.</small>
+    </fieldset>
     <fieldset>
       <legend>Page password</legend>
       <label>New password
@@ -378,6 +386,25 @@
       <button type="button" id="cfg-logout" class="plain" hidden style="margin-right:auto">Log out</button>
       <button type="button" id="cfg-cancel" class="plain">Cancel</button>
       <button type="submit" class="plain primary">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="camlogin" aria-labelledby="camlogin-title">
+  <form id="camlogin-form">
+    <h2 id="camlogin-title"></h2>
+    <label>User name
+      <input id="camlogin-user" required maxlength="200" autocomplete="off" spellcheck="false" autocapitalize="none">
+    </label>
+    <label>Password
+      <input id="camlogin-pass" type="password" maxlength="200" autocomplete="new-password">
+      <small>The camera's own login. For a Tapo that is its camera account, made in the Tapo app
+        in the camera's settings (Advanced Settings, Camera Account). It isn't your Tapo login.</small>
+    </label>
+    <div id="camlogin-error" class="msg" role="alert"></div>
+    <div class="actions">
+      <button type="button" id="camlogin-forget" class="plain" style="margin-right:auto">Forget login</button>
+      <button type="button" id="camlogin-cancel" class="plain">Cancel</button>
+      <button type="submit" id="camlogin-save" class="plain primary">Save</button>
     </div>
   </form>
 </dialog>
@@ -875,11 +902,12 @@ async function send(name, action) {
 }
 
 // ---- Cameras: one snapshot per printer, refreshed with the printer list ----
-let camPrinters = new Set(), camWhy = {}, camsAt = 0;
-// Per printer: when its picture was taken (direct ones), where it came from, and when to
-// ask again. Pictures read straight from the printer are asked for several times a
-// second (the server answers "nothing new" until there is one), which is what makes them
-// move; Watchtower's are stills, fetched every five seconds.
+let camPrinters = new Set(), camsAt = 0;
+// Per printer: when its picture was taken (live ones), where it came from, and when to ask
+// again. Pictures read straight from a camera are asked for several times a second (the
+// server answers "nothing new" until there is one), which is what makes them move;
+// Watchtower's are stills, fetched every five seconds. Which camera it is, the printer's own
+// or a second one added to it in Watchtower, is the server's business.
 const camState = new Map();
 const CAM_LIVE_MS = 200, CAM_STILL_MS = 5000;
 
@@ -888,13 +916,12 @@ async function loadCams() {
   try {
     const c = await (await fetch('api/cameras', { cache: 'no-store' })).json();
     camPrinters = new Set(c.printers || []);
-    camWhy = c.why || {};
     document.getElementById('camnote').textContent = c.error || '';
   } catch { /* keep the last list; the printer poll reports a dead server */ }
 }
 
 async function loadCam(name, img) {
-  const st = camState.get(name) || { taken: 0, source: '', busy: false, next: 0, fails: 0, url: '' };
+  const st = camState.get(name) || { taken: 0, source: '', busy: false, next: 0, fails: 0, urls: [] };
   camState.set(name, st);
   if (st.busy || Date.now() < st.next) return;
   st.busy = true;
@@ -903,17 +930,20 @@ async function loadCam(name, img) {
     if (r.status !== 200 && r.status !== 204) throw new Error('no picture');
     st.source = r.headers.get('X-Camera-Source') || '';
     if (r.status === 200) {
-      const url = URL.createObjectURL(await r.blob()), old = st.url;
+      const turned = r.headers.get('X-Camera-Turn') === '180';
+      st.urls.push(URL.createObjectURL(await r.blob()));
       st.taken = +r.headers.get('X-Camera-Taken') || 0;
-      st.url = url;
-      img.onload = () => { if (old) URL.revokeObjectURL(old); };
-      img.src = url;
+      // Once this one is on show, let go of every picture before it.
+      img.onload = () => {
+        img.classList.toggle('turned', turned);
+        while (st.urls.length > 1) URL.revokeObjectURL(st.urls.shift());
+      };
+      img.src = st.urls[st.urls.length - 1];
       img.hidden = false;
     }
     st.fails = 0;
-    // Hovering says where the picture comes from and, if not the printer, why not.
-    img.title = st.source === 'direct' ? 'Live from the printer'
-      : 'Picture from Watchtower' + ((r.headers.get('X-Camera-Why') || camWhy[name]) ? ': ' + (r.headers.get('X-Camera-Why') || camWhy[name]) : '');
+    // Hovering says which camera it is and, if the picture isn't live, why not.
+    img.title = decodeURIComponent(r.headers.get('X-Camera-Note') || '');
     st.next = Date.now() + (st.source === 'direct' ? CAM_LIVE_MS : CAM_STILL_MS);
   } catch {
     if (++st.fails >= 3) img.hidden = true;
@@ -1466,6 +1496,9 @@ async function openSettings() {
   } catch { /* server unreachable: the form still opens, saving will report it */ }
   keyHint();
   loadDisplays();
+  loadSecond();
+  clearInterval(cam2Timer);
+  cam2Timer = setInterval(loadSecond, 3000);
   dlg.showModal();
 }
 
@@ -1499,6 +1532,72 @@ $('settings-form').addEventListener('submit', async e => {
     $('cfg-error').textContent = err instanceof TypeError ? "Can't reach the MakeReady server." : err.message;
   }
 });
+
+// ---- Second cameras: how each is shown, and the login that makes one live ----
+let cam2Timer = null, cam2Shown = '', camLoginFor = null;
+const camLoginDlg = $('camlogin');
+async function loadSecond() {
+  let list;
+  try {
+    list = (await (await fetch('api/cameras', { cache: 'no-store' })).json()).second || [];
+  } catch { return; }                       // the next try will do
+  const text = JSON.stringify(list);
+  if (text === cam2Shown) return;           // nothing new: a button may have the focus
+  cam2Shown = text;
+  $('cam2').hidden = !list.length;
+  $('cam2-list').replaceChildren(...list
+    .sort((a, b) => a.printer.localeCompare(b.printer, undefined, { numeric: true }))
+    .map(c => {
+      const row = el('div', 'disp-row'), who = el('span', 'who');
+      who.append(el('span', 'dot2' + (c.live ? ' on' : '')), c.printer, el('small', '', c.camera),
+                 el('span', 'meta', c.how + (c.why ? ': ' + c.why : '')));
+      row.append(who);
+      // Live with the login Watchtower has: nothing to set.
+      if (c.canLogin && (c.hasLogin || !c.live)) {
+        const set = el('button', 'plain', c.hasLogin ? 'Change login' : 'Set login');
+        set.type = 'button';
+        set.addEventListener('click', () => openCamLogin(c));
+        row.append(set);
+      }
+      return row;
+    }));
+}
+function openCamLogin(c) {
+  camLoginFor = c;
+  $('camlogin-title').textContent = 'Login for ' + c.camera + ' on ' + c.printer;
+  $('camlogin-user').value = $('camlogin-pass').value = $('camlogin-error').textContent = '';
+  $('camlogin-forget').hidden = !c.hasLogin;
+  camLoginDlg.showModal();
+}
+// The server tries the login on the camera before keeping it, which takes a few seconds. It
+// never sends a saved one back.
+async function saveCamLogin(user, password) {
+  const c = camLoginFor, save = $('camlogin-save'), err = $('camlogin-error');
+  err.textContent = '';
+  save.disabled = $('camlogin-forget').disabled = true;
+  if (user) save.textContent = 'Trying it…';
+  try {
+    const r = await fetch('api/cameras/login', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ printer: c.printer, camera: c.camera, user, password }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Could not save the login.');
+    camLoginDlg.close();
+    if (camState.has(c.printer)) camState.get(c.printer).next = 0;      // show it at once
+    loadSecond();
+  } catch (e) {
+    err.textContent = e instanceof TypeError ? "Can't reach the MakeReady server." : e.message;
+  }
+  save.disabled = $('camlogin-forget').disabled = false;
+  save.textContent = 'Save';
+}
+$('camlogin-form').addEventListener('submit', e => {
+  e.preventDefault();
+  saveCamLogin($('camlogin-user').value.trim(), $('camlogin-pass').value);
+});
+$('camlogin-forget').addEventListener('click', () => saveCamLogin('', ''));
+$('camlogin-cancel').addEventListener('click', () => camLoginDlg.close());
+camLoginDlg.addEventListener('close', () => { $('camlogin-pass').value = ''; });
+dlg.addEventListener('close', () => clearInterval(cam2Timer));
 
 // ---- Printer firmware: upload one offline update file, copy it to chosen printers ----
 const fwDlg = $('fw');

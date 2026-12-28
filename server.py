@@ -89,7 +89,8 @@ CFG = load_config()
 LOCK = threading.Lock()
 SAVED_KEYS = ("WATCHTOWER_URL", "WATCHTOWER_API_KEY", "WATCHTOWER_CA", "WATCHTOWER_INSECURE",
               "WATCHTOWER_USERNAME", "WATCHTOWER_PASSWORD", "PAGE_PASSWORD_HASH",
-              "SESSION_SECRET", "DISPLAY_TOKENS", "DISPLAY_SETTINGS", "PRINTER_CODES")
+              "SESSION_SECRET", "DISPLAY_TOKENS", "DISPLAY_SETTINGS", "PRINTER_CODES",
+              "CAMERA_LOGINS")
 
 
 def truthy(v):
@@ -178,6 +179,8 @@ def update_config(new):
             CFG["SESSION_SECRET"] = secrets.token_hex(32)   # logs out every other browser
         save_config()
     cam_reset()
+    with FW_LOCK:
+        FW.update(targets={}, targets_due=0)         # maybe another Watchtower's printers
     return None
 
 
@@ -279,6 +282,7 @@ if auth_required() and not CFG.get("SESSION_SECRET"):
 # That API is undocumented and may change between Watchtower versions.
 STREAMS_TTL = 30      # seconds to reuse the stream list
 FRAME_TTL = 2         # seconds to reuse a frame, so several open pages share one fetch
+FRAME_RETRY = 10      # seconds to leave a stream alone that had no frame to give
 CAM_RETRY = 60        # seconds to wait after a failed login / stream list
 CAM_LOCK = threading.Lock()
 CAM = {}
@@ -513,7 +517,7 @@ def queue_next(job_id):
 
 
 def cam_streams():
-    """({printer name: stream name}, error). Chamber cameras first; online streams only."""
+    """({printer name: [(camera name, stream name), ...]}, error), online streams only."""
     user, password = cam_creds()
     if not (user and password and root_url()):
         return {}, ""
@@ -530,10 +534,10 @@ def cam_streams():
                    if isinstance(s, dict) and s.get("enabled", True)
                    and str(s.get("state", "")).upper() == "ONLINE"
                    and s.get("printer_name") and (s.get("stream_name") or s.get("name"))]
-        streams.sort(key=lambda s: "chamber" not in str(s.get("camera_name") or "").lower())
         found = {}
         for s in streams:
-            found.setdefault(s["printer_name"], s.get("stream_name") or s.get("name"))
+            found.setdefault(s["printer_name"], []).append(
+                (str(s.get("camera_name") or ""), str(s.get("stream_name") or s.get("name"))))
         with CAM_LOCK:
             CAM.update(streams=found, streams_at=time.time(), error="")
         return found, ""
@@ -544,19 +548,22 @@ def cam_streams():
         return {}, err
 
 
-# Pictures straight from the printer, where that can be done. Bambu's P1 and A1 printers
-# serve their camera as a run of JPEGs on port 6000 (TLS, logged in with the access code),
-# about one a second, which needs nothing but a socket. Their X1, X2, H2 and P2 printers
-# serve video instead (RTSP over TLS, port 322), which is read with ffmpeg when that is
-# installed (it is in the Docker image): one ffmpeg per printer being looked at, decoding
-# only the key frames and handing over a JPEG a second. Without ffmpeg those printers
-# come through Watchtower. A printer is read directly once its access code has been
-# entered (in the printer firmware dialog); if that fails, Watchtower's picture is used
-# for a minute before trying again.
+# Pictures straight from the camera, where that can be done. Two ways of reading one:
+#
+# - Bambu's P1 and A1 printers serve their own camera as a run of JPEGs on port 6000 (TLS,
+#   logged in with the access code), about one a second. That takes nothing but a socket.
+# - Everything that sends video is read with ffmpeg when that is installed (it is in the
+#   Docker image): the other Bambu printers' own cameras (RTSP over TLS, port 322, access
+#   code), and a second camera somebody has added to a printer in Watchtower, a Tapo for
+#   example (RTSP or HTTP, with the camera's own login).
+#
+# A camera is read only while somebody is looking at it. If it can't be, Watchtower's still
+# of the same camera is used, and it is tried again a minute later.
 DIRECT_PORT = int(os.environ.get("PRINTER_CAMERA_PORT") or 6000)
 RTSP_PORT = int(os.environ.get("PRINTER_RTSP_PORT") or 322)
-# Pictures a second taken from a printer's video. More is smoother and costs more
-# processor time on the server, for each printer being looked at.
+CAMERA_PORTS = {"rtsp": 554, "rtsps": 322, "http": 80, "https": 443}    # when none is given
+# Pictures a second taken from a camera's video. More is smoother and costs more processor
+# time on the server, for each camera being looked at.
 CAMERA_FPS = max(1, min(15, int(os.environ.get("PRINTER_CAMERA_FPS") or 5)))
 FFMPEG = shutil.which("ffmpeg")
 
@@ -576,30 +583,307 @@ def _ffmpeg_tls_option():
 # As with the file copy, the printer's certificate can't be checked against its address:
 # the access code is what identifies it.
 FFMPEG_TLS = _ffmpeg_tls_option() if FFMPEG else []
-DIRECT_IDLE = 20                 # seconds without a request before the connection is dropped
+DIRECT_IDLE = 20                 # seconds without a request before a camera is let go
 DIRECT_FRESH = 6                 # seconds a direct picture counts as current
-DIRECT_RETRY = 60                # seconds to leave a printer alone after a failure
-DIRECT = {}                      # printer -> {"at", "jpeg", "want", "running", "retry_at", "error"}
+DIRECT_RETRY = 60                # seconds to leave a camera alone after a failure
+# A second camera that refuses its login is left alone for longer. By users' accounts a Tapo
+# lets nobody in for half an hour after about ten wrong ones, which would cost Watchtower its
+# picture too.
+REFUSED_RETRY = 1800
+# (reader, its arguments) -> {"at", "jpeg", "want", "running", "since", "retry_at", "error",
+# "refused", "logged"}. Keyed by exactly what is read, so a changed code, login or address is
+# a fresh start. The keys hold those secrets: they are never shown or logged.
+DIRECT = {}
+DIRECT_LOCK = threading.Lock()   # its own: CAM_LOCK is held while logging in to Watchtower
 
 
-def direct_target(printer):
-    """(kind, host, access code) if the named printer's camera can be read directly, else
-    None. kind is "jpeg" (P1, A1: pictures) or "rtsp" (the others: video, through ffmpeg)."""
+class CameraError(Exception):
+    """A camera that couldn't be read. str() says why in a few words."""
+
+    def __init__(self, why, refused=False, wait=DIRECT_RETRY, log=""):
+        super().__init__(why)
+        self.refused = refused   # it turned the login down
+        self.wait = wait         # seconds before trying again
+        self.log = log           # everything known, for the server's log
+
+
+def _keep_picture(d, jpeg):
+    """Note a camera's newest picture. False once nobody has asked for one in a while,
+    which is when its reader stops."""
+    with DIRECT_LOCK:
+        if jpeg[:2] == b"\xff\xd8":
+            d.update(at=time.time(), jpeg=jpeg, error="", refused=False)
+        return time.time() - d["want"] <= DIRECT_IDLE
+
+
+def _read_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(min(65536, size - len(data)))
+        if not chunk:
+            raise CameraError("the printer closed the connection")   # mostly a wrong code
+        data += chunk
+    return bytes(data)
+
+
+def _stills_reader(d, host, code):
+    """A P1's or A1's own camera: JPEGs one after another over a TLS socket."""
+    ctx = ssl.create_default_context()               # the printer's certificate is its own
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, DIRECT_PORT), timeout=8) as raw, \
+            ctx.wrap_socket(raw) as s:
+        s.settimeout(10)
+        s.sendall(struct.pack("<IIII", 0x40, 0x3000, 0, 0)
+                  + b"bblp".ljust(32, b"\0") + code.encode()[:32].ljust(32, b"\0"))
+        while True:
+            size = struct.unpack("<I", _read_exact(s, 16)[:4])[0]
+            if not 0 < size <= 4_000_000:
+                raise CameraError("unexpected reply")
+            if not _keep_picture(d, _read_exact(s, size)):
+                return
+
+
+def _ffmpeg_args(url):
+    """ffmpeg's arguments for turning a camera's video into JPEGs on stdout, CAMERA_FPS a
+    second, as they happen (no buffering up)."""
+    scheme = url.split(":", 1)[0]
+    return [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "verbose", "-nostats",
+            *(["-rtsp_transport", "tcp"] if scheme in ("rtsp", "rtsps") else []),
+            *(FFMPEG_TLS if scheme in ("rtsps", "https") else []),
+            "-fflags", "nobuffer", "-flags", "low_delay", "-i", url, "-an",
+            "-vf", "fps=%d,scale='min(1280,iw)':-2" % CAMERA_FPS, "-q:v", "6",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+
+
+def _ffmpeg_reason(said):
+    """Why ffmpeg gave up, from what it said: how each line about a failure ends, without
+    the ones that only repeat another."""
+    reasons = []
+    for line in reversed(said):                      # the last lines sum it up
+        if "://" in line or re.search(r"frames? (de|en)coded|packets (read|muxed)", line) \
+                or not re.search(r"error|fail|refus|unauthor|denied|timed? ?out|not found|"
+                                 r"invalid| 4\d\d ", line, re.I):
+            continue
+        reason = re.sub(r"^\[[^\]]*\]\s*", "", line).rsplit(": ", 1)[-1]
+        plain = re.sub(r"\W", "", reason).lower()
+        if plain and not any(plain in re.sub(r"\W", "", r).lower() for r in reasons):
+            reasons.append(reason)
+        if len(reasons) == 2:
+            break
+    return "; ".join(reasons)[:200]
+
+
+def _video_reader(d, scheme, host, port, path, user, password):
+    """Any camera that sends video: run ffmpeg on it and keep the newest JPEG it makes."""
+    import select
+    secret = urllib.parse.quote(password, safe="")
+    login = "%s:%s@" % (urllib.parse.quote(user, safe=""), secret) if user else ""
+    url = "%s://%s%s:%d%s" % (scheme, login, host, port, path)
+
+    def clean(text):
+        """What may be written down: no login, whether in front of the address or in its path."""
+        text = text.replace(url, "%s://%s:%d%s" % (scheme, host, port, path))
+        for hide in (secret, password):
+            text = text.replace(hide, "<hidden>") if hide else text
+        return re.sub(r"(?i)((?:pass|pwd|token|key)[a-z_]*=)[^&\s]+", r"\1<hidden>", text)
+
+    said = []
+    proc = subprocess.Popen(_ffmpeg_args(url), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        def listen():                                # keep the end of what ffmpeg says
+            for line in proc.stderr:
+                said.append(clean(line.decode("utf-8", "replace").strip()))
+                del said[:-25]
+        listener = threading.Thread(target=listen, daemon=True)
+        listener.start()
+        out, buf, trouble = proc.stdout.fileno(), b"", ""
+        while not trouble:
+            if not select.select([out], [], [], 20)[0]:
+                trouble = "no picture for 20 seconds"
+                break
+            chunk = os.read(out, 262144)
+            if not chunk:
+                listener.join(2)                     # let ffmpeg's last words arrive
+                trouble = _ffmpeg_reason(said) or "the video ended"
+                if trouble == "End of file":
+                    trouble = "the camera closed the connection"
+                break
+            buf += chunk
+            wanted = True
+            while wanted:                            # JPEGs end with FF D9
+                end = buf.find(b"\xff\xd9")
+                if end < 0:
+                    break
+                jpeg, buf = buf[:end + 2], buf[end + 2:]
+                wanted = _keep_picture(d, jpeg[max(0, jpeg.find(b"\xff\xd8")):])
+            if not wanted:
+                return
+            if len(buf) > 8_000_000:
+                trouble = "unexpected reply"
+    finally:
+        proc.kill()
+        proc.wait()
+    refused = bool(re.search(r"\b40[13]\b", trouble))
+    raise CameraError(trouble, refused,
+                      REFUSED_RETRY if refused and user != "bblp" else DIRECT_RETRY,
+                      "Camera at %s could not be read %s. ffmpeg said:\n  %s"
+                      % (clean(url), "as " + user if user else "without a login",
+                         "\n  ".join(said) or "(nothing)"))
+
+
+def _read_camera(way, d):
+    """Thread: read one camera until nobody is looking or it fails, and note how it ended."""
+    reader, args = way
+    failed = None
+    try:
+        reader(d, *args)
+    except CameraError as e:
+        failed = e
+    except Exception as e:
+        failed = CameraError(str(getattr(e, "strerror", None) or e) or e.__class__.__name__)
+    log, now = "", time.time()
+    with DIRECT_LOCK:
+        d["running"] = False
+        if failed:
+            d.update(error=str(failed), refused=failed.refused, retry_at=now + failed.wait)
+            # The same trouble is logged once an hour, not once a minute.
+            if failed.log and (d["logged"][0] != d["error"] or now - d["logged"][1] > 3600):
+                d["logged"], log = (d["error"], now), failed.log
+    if log:
+        print(log, file=sys.stderr)
+
+
+def direct_frame(way, wait=6):
+    """(jpeg, when it was taken) from a camera read directly, which starts the reading if
+    need be. (None, 0) if there is no current picture."""
+    now = time.time()
+    with DIRECT_LOCK:
+        for old in [k for k, v in DIRECT.items() if not v["running"] and now - v["want"] > 3600]:
+            del DIRECT[old]                          # changed logins, printers that have gone
+        d = DIRECT.setdefault(way, {"at": 0, "jpeg": None, "want": 0, "running": False,
+                                    "since": 0, "retry_at": 0, "error": "", "refused": False,
+                                    "logged": ("", 0)})
+        d["want"] = now
+        if not d["running"] and now >= d["retry_at"]:
+            d.update(running=True, since=now)
+            threading.Thread(target=_read_camera, daemon=True, args=(way, d)).start()
+        # The first picture takes a moment. Don't hold the page up for longer, nor at all
+        # after a failure: there is another picture to show meanwhile.
+        deadline = d["since"] + (0 if d["error"] else wait)
+    while True:
+        with DIRECT_LOCK:
+            if d["jpeg"] and time.time() - d["at"] < DIRECT_FRESH:
+                return d["jpeg"], d["at"]
+            if not d["running"] or time.time() >= deadline:
+                return None, 0
+        time.sleep(0.1)
+
+
+def direct_state(way):
+    """(why it can't be read or "", whether it refused the login, whether it is live now)."""
+    with DIRECT_LOCK:
+        d = DIRECT.get(way)
+        if not d:
+            return "", False, False
+        return d["error"], d["refused"], bool(d["jpeg"]) and time.time() - d["at"] < 30
+
+
+# A printer can have two cameras in Watchtower: its own, which Watchtower calls Integrated,
+# and one or more that somebody has added, called External. An added one is there because it
+# shows the printer better, so it is shown in place of the printer's own whenever it has a
+# picture to give.
+def camera_details(c):
+    """One camera from Watchtower's printer list, taken apart: where it is, which way up,
+    and its login if that is given. Watchtower's form has no field for a login, so it goes
+    in front of the address, as in any web address ("user:password@192.168.1.50"). One that
+    Watchtower hides ("***set***") has to be entered in Settings."""
+    before, _, host = str(c.get("ip") or "").strip().rpartition("@")
+    user, _, password = before.partition(":")
+    user, password = urllib.parse.unquote(user), urllib.parse.unquote(password)
+    if not before:
+        user, password = str(c.get("username") or "").strip(), str(c.get("access_code") or "")
+    if user == "bblp" or "***" in user + password:   # a printer's login is not for others
+        user = password = ""
+    try:
+        port = int(c.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    path = str(c.get("path") or "").strip().split("#", 1)[0]     # after a #: go2rtc's options
+    path = urllib.parse.quote(path, safe="/?&=%:@!$'()*+,;~")
+    return {"name": str(c.get("name") or "").strip() or "Camera",
+            "scheme": str(c.get("protocol") or "").strip().lower(),
+            "host": host if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.\-]{0,252}", host) else "",
+            "port": port if 0 < port < 65536 else 0,
+            "path": path if not path or path.startswith("/") else "/" + path,
+            "user": user, "password": password,
+            "turn": truthy(c.get("rotate180"))}      # mounted upside down
+
+
+def _is_own_camera(c, addresses):
+    """Whether a camera Watchtower lists for a printer is the one built into it. That one has
+    the printer's own address; the type settles it when the address doesn't."""
+    kind, host = str(c.get("type") or "").lower(), camera_details(c)["host"]
+    if host in addresses:
+        return True
+    if "external" in kind or "integrated" in kind:
+        return "integrated" in kind
+    return not host or "chamber" in str(c.get("name") or "").lower()
+
+
+def second_camera(printer):
+    """The camera to show for a printer instead of its own, or None. Of several, one that is
+    online in Watchtower, and of those one that can be read directly."""
+    cams = (fw_targets().get(printer) or {}).get("added") or []
+    if len(cams) > 1:
+        cams = sorted(cams, key=lambda c: (not stream_of(printer, c), not second_way(printer, c)))
+    return cams[0] if cams else None
+
+
+def camera_logins():
+    """{printer: {camera: {"user", "password"}}} as entered in Settings. Never sent to the
+    page."""
+    saved = CFG.get("CAMERA_LOGINS")
+    return {str(p): {str(c): v for c, v in cams.items() if isinstance(v, dict) and v.get("user")}
+            for p, cams in saved.items() if isinstance(cams, dict)} if isinstance(saved, dict) else {}
+
+
+def own_way(printer):
+    """How to read a printer's own camera directly: (reader, its arguments), or None."""
     code = printer_codes().get(printer)
-    if not code:
-        return None
     t = fw_targets().get(printer)
-    if not t or not t["bambu"] or not t["host"]:
+    if not code or not t or not t["bambu"] or not t["host"]:
         return None
-    # Every Bambu printer but the P1 and A1 sends video, newer models included.
-    if model_family(t["model"], "bambu") in ("p1", "a1", "a1mini"):
-        return "jpeg", t["host"], code
-    return ("rtsp", t["host"], code) if FFMPEG else None
+    # Every Bambu printer but the P1, A1 and A2L sends video, newer models included.
+    if model_family(t["model"], "bambu") in ("p1", "a1", "a1mini", "a2l"):
+        return _stills_reader, (t["host"], code)
+    if not FFMPEG:
+        return None
+    # Where Watchtower is told the camera is, if it says; else Bambu's usual place.
+    cam = t["cam"]
+    return _video_reader, (
+        cam["scheme"] if cam.get("scheme") in ("rtsp", "rtsps") else "rtsps", t["host"],
+        RTSP_PORT if os.environ.get("PRINTER_RTSP_PORT") else cam.get("port") or RTSP_PORT,
+        cam.get("path") or "/streaming/live/1", "bblp", code)
 
 
-def direct_why_not(printer):
-    """Why the named printer's pictures are not coming straight from it, in a few words;
-    "" if they are, or could be."""
+def second_way(printer, cam, login=None):
+    """How to read a printer's second camera directly, or None. login: (user, password) to
+    use instead of the one entered in Settings, or else Watchtower's."""
+    if not FFMPEG or cam["scheme"] not in CAMERA_PORTS or not cam["host"]:
+        return None
+    if login is None:
+        saved = camera_logins().get(printer, {}).get(cam["name"])
+        login = ((str(saved["user"]), str(saved.get("password") or "")) if saved
+                 else (cam["user"], cam["password"]))
+    return _video_reader, (cam["scheme"], cam["host"], cam["port"] or CAMERA_PORTS[cam["scheme"]],
+                           cam["path"]) + tuple(login)
+
+
+def own_why_not(printer):
+    """Why a printer's own camera is not read directly, in a few words; "" if it is, or
+    could be."""
     if not printer_codes().get(printer):
         return "its access code hasn't been set (Settings, Printer firmware)"
     t = fw_targets().get(printer)
@@ -609,213 +893,167 @@ def direct_why_not(printer):
         return "only Bambu printers can be read directly"
     if not t["host"]:
         return "Watchtower has no address for it"
-    if not direct_target(printer):
+    way = own_way(printer)
+    if not way:
         return "ffmpeg isn't installed"
-    with CAM_LOCK:
-        d = DIRECT.get(printer) or {}
-        if d.get("error") and time.time() < d.get("retry_at", 0):
-            return "the printer couldn't be read: %s" % d["error"]
-    return ""
+    error, refused, _live = direct_state(way)
+    if refused:
+        return "the printer refused its access code (Settings, Printer firmware)"
+    return "the printer couldn't be read: " + error if error else ""
 
 
-def _read_exact(sock, size):
-    data = bytearray()
-    while len(data) < size:
-        chunk = sock.recv(min(65536, size - len(data)))
-        if not chunk:
-            raise OSError("the printer closed the connection")
-        data += chunk
-    return bytes(data)
+def second_why_not(printer, cam):
+    """The same for a second camera."""
+    way = second_way(printer, cam)
+    if not way:
+        return ("ffmpeg isn't installed" if not FFMPEG
+                else "Watchtower gives no address for it" if cam["scheme"] in CAMERA_PORTS
+                else "this kind of camera can't be read directly")
+    error, refused, _live = direct_state(way)
+    if refused:
+        return "it refused its login" if way[1][4] else "it needs its login"
+    return "it couldn't be read directly: " + error if error else ""
 
 
-def _ffmpeg_args(url):
-    """ffmpeg's arguments for turning a printer's video into JPEGs on stdout, CAMERA_FPS a
-    second, as they happen (no buffering up)."""
-    return [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "verbose", "-rtsp_transport", "tcp",
-            *FFMPEG_TLS,
-            "-fflags", "nobuffer", "-flags", "low_delay", "-i", url, "-an",
-            "-vf", "fps=%d,scale='min(1280,iw)':-2" % CAMERA_FPS, "-q:v", "6",
-            "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+def stream_of(printer, cam=None):
+    """Watchtower's name for the stream of a printer's second camera, or of its own when cam
+    is None; "" if it lists none that is online."""
+    streams = cam_streams()[0].get(printer) or []
+    t = fw_targets().get(printer) or {}
+    own = (t.get("cam") or {}).get("name", "").casefold()
+    added = [c["name"].casefold() for c in t.get("added") or []]
+    named = {name.strip().casefold(): stream for name, stream in reversed(streams)}
+    # Streams under a name that isn't in the printer's camera list.
+    known = added + ([own] if own else [])
+    other = [stream for name, stream in streams if name.strip().casefold() not in known]
+    if cam:
+        # Under its name; or it is the one left over when everything else is accounted for.
+        return named.get(cam["name"].casefold()) or (
+            other[0] if own and own in named and len(other) == len(added) == 1 else "")
+    chamber = [stream for name, stream in streams if stream in other and "chamber" in name.lower()]
+    return (named.get(own) if own else "") or (chamber or other or [""])[0]
 
 
-def _rtsp_reader(printer, host, code):
-    """The same for a printer that sends video: run ffmpeg on it and keep its newest JPEG."""
-    import select
-    error, proc, said = "", None, []
-    try:
-        # Where Watchtower is told the camera is, if it says; else Bambu's usual place.
-        cam = (fw_targets().get(printer) or {}).get("cam") or {}
-        scheme = cam.get("protocol") if cam.get("protocol") in ("rtsp", "rtsps") else "rtsps"
-        port = cam["port"] if isinstance(cam.get("port"), int) and 0 < cam["port"] < 65536 \
-            and not os.environ.get("PRINTER_RTSP_PORT") else RTSP_PORT
-        path = cam["path"] if str(cam.get("path") or "").startswith("/") else "/streaming/live/1"
-        # The camera's own address, when Watchtower holds one that differs from the printer's.
-        if re.fullmatch(r"[0-9A-Za-z.\-]{1,253}", cam.get("ip") or ""):
-            host = cam["ip"]
-        where = "%s://%s:%d%s" % (scheme, host, port, path)
-        secret = urllib.parse.quote(code, safe="")
-        user = cam["user"] if re.fullmatch(r"[0-9A-Za-z._\-]{1,64}", cam.get("user") or "") else "bblp"
-        where += " as " + user
-        url = "%s://%s:%s@%s:%d%s" % (scheme, user, secret, host, port, path)
-        proc = subprocess.Popen(_ffmpeg_args(url), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-        def listen():                               # keep the end of what ffmpeg says
-            for line in proc.stderr:
-                text = line.decode("utf-8", "replace").strip()
-                for hide in {secret, code}:          # never keep the access code
-                    text = text.replace(hide, "<code>")
-                said.append(text)
-                del said[:-25]
-        threading.Thread(target=listen, daemon=True).start()
-        out, buf = proc.stdout.fileno(), b""
-        while True:
-            if not select.select([out], [], [], 20)[0]:
-                raise OSError("no picture for 20 seconds")
-            chunk = os.read(out, 262144)
-            if not chunk:
-                raise OSError("the video ended")
-            buf += chunk
-            while True:                              # JPEGs end with FF D9
-                end = buf.find(b"\xff\xd9")
-                if end < 0:
-                    break
-                jpeg, buf = buf[:end + 2], buf[end + 2:]
-                start = jpeg.find(b"\xff\xd8")
-                if start >= 0:
-                    with CAM_LOCK:
-                        DIRECT[printer].update(at=time.time(), jpeg=jpeg[start:], error="")
-            if len(buf) > 8_000_000:
-                raise OSError("unexpected reply")
-            with CAM_LOCK:
-                if time.time() - DIRECT[printer]["want"] > DIRECT_IDLE:
-                    return
-    except Exception as e:
-        time.sleep(0.2)                              # let ffmpeg's own words arrive
-        # The lines that say what went wrong, for the page; everything, for the log.
-        bad = [re.sub(r"^\[[^\]]*\]\s*", "", w) for w in said
-               if "://" not in w
-               and re.search(r"error|fail|refus|unauthor|denied|timed? ?out|not found|invalid| 4\d\d ",
-                             w, re.I)]
-        error = ("; ".join(dict.fromkeys(bad[-3:]))[:200]
-                 or str(getattr(e, "strerror", None) or e) or e.__class__.__name__)
-        print("Camera of %s at %s could not be read. ffmpeg said:\n  %s"
-              % (printer, locals().get("where", host), "\n  ".join(said) or "(nothing)"),
-              file=sys.stderr)
-    finally:
-        if proc:
-            proc.kill()
-            proc.wait()
-        with CAM_LOCK:
-            d = DIRECT[printer]
-            d["running"] = False
-            if error:
-                d.update(error=error, retry_at=time.time() + DIRECT_RETRY)
-
-
-def _direct_reader(printer, host, code):
-    """Keep the newest picture from a printer's camera for as long as somebody is looking."""
-    error = ""
-    try:
-        ctx = ssl.create_default_context()           # the printer's certificate is its own
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        with socket.create_connection((host, DIRECT_PORT), timeout=8) as raw, \
-                ctx.wrap_socket(raw) as s:
-            s.settimeout(10)
-            s.sendall(struct.pack("<IIII", 0x40, 0x3000, 0, 0)
-                      + b"bblp".ljust(32, b"\0") + code.encode()[:32].ljust(32, b"\0"))
-            while True:
-                size = struct.unpack("<I", _read_exact(s, 16)[:4])[0]
-                if not 0 < size <= 4_000_000:
-                    raise OSError("unexpected reply")
-                jpeg = _read_exact(s, size)
-                with CAM_LOCK:
-                    d = DIRECT[printer]
-                    if jpeg[:2] == b"\xff\xd8":
-                        d.update(at=time.time(), jpeg=jpeg, error="")
-                    if time.time() - d["want"] > DIRECT_IDLE:
-                        return
-    except Exception as e:
-        error = str(getattr(e, "strerror", None) or e) or e.__class__.__name__
-    finally:
-        with CAM_LOCK:
-            d = DIRECT[printer]
-            d["running"] = False
-            if error:                                # most often a wrong access code
-                d.update(error=error, retry_at=time.time() + DIRECT_RETRY)
-
-
-def direct_frame(printer):
-    """A current JPEG straight from the printer, or None to fall back on Watchtower."""
-    target = direct_target(printer)
-    if not target:
-        return None
-    now = time.time()
-    with CAM_LOCK:
-        d = DIRECT.setdefault(printer, {"at": 0, "jpeg": None, "want": 0, "running": False,
-                                        "retry_at": 0, "error": ""})
-        d["want"] = now
-        if now < d["retry_at"]:
-            return None
-        if not d["running"]:
-            d["running"] = True
-            threading.Thread(target=_rtsp_reader if target[0] == "rtsp" else _direct_reader,
-                             daemon=True, args=(printer,) + target[1:]).start()
-    deadline = now + 6                               # the first picture takes a moment
-    while time.time() < deadline:
-        with CAM_LOCK:
-            if d["jpeg"] and time.time() - d["at"] < DIRECT_FRESH:
-                return d["jpeg"]
-            if not d["running"]:
-                return None
-        time.sleep(0.1)
-    return None
-
-
-def direct_cameras():
-    """Names of the printers whose pictures are coming straight from the printer."""
-    now = time.time()
-    with CAM_LOCK:
-        return sorted(k for k, d in DIRECT.items() if d["jpeg"] and now - d["at"] < 30)
-
-
-def cam_picture(printer, after=0.0):
-    """(jpeg, source, taken) for a printer: source is "direct" or "watchtower", taken when
-    a direct picture arrived, in whole milliseconds (0 otherwise). jpeg is b"" when the
-    newest direct picture is no newer than `after`, the one the page already has; None
-    when there is no picture."""
-    jpeg = direct_frame(printer)
-    if jpeg:
-        with CAM_LOCK:
-            at = int(DIRECT[printer]["at"] * 1000)
-        return (b"" if after and at <= after else jpeg), "direct", at
-    jpeg = cam_frame(printer, direct=False)
-    return jpeg, "watchtower", 0
-
-
-def cam_frame(printer, direct=True):
-    """One JPEG for a printer, or None."""
-    jpeg = direct_frame(printer) if direct else None
-    if jpeg:
-        return jpeg
-    stream = cam_streams()[0].get(printer)
+def watchtower_frame(stream):
+    """A still of one of Watchtower's streams, or None."""
     if not stream:
         return None
     with CAM_LOCK:
-        at, jpeg = CAM["frames"].get(printer, (0, None))
-    if jpeg and time.time() - at < FRAME_TTL:
+        at, jpeg = CAM["frames"].get(stream, (0, None))
+    if time.time() - at < (FRAME_TTL if jpeg else FRAME_RETRY):
         return jpeg
     try:
         jpeg = cam_fetch("/api/go2rtc/frame.jpeg?src=" + urllib.parse.quote(stream, safe=""),
                          timeout=15)
     except Exception:
-        return None
-    if jpeg[:2] != b"\xff\xd8":
-        return None
+        jpeg = None
+    if jpeg and jpeg[:2] != b"\xff\xd8":
+        jpeg = None
     with CAM_LOCK:
-        CAM["frames"][printer] = (time.time(), jpeg)
+        CAM["frames"][stream] = (time.time(), jpeg)
     return jpeg
+
+
+def _picture(way, find_stream):
+    """One camera's picture: {"jpeg", "source", "taken"}, read directly if there is a way to
+    and otherwise from Watchtower; None if neither has one."""
+    if way:
+        jpeg, at = direct_frame(way)
+        if jpeg:
+            return {"jpeg": jpeg, "source": "direct", "taken": int(at * 1000)}
+    jpeg = watchtower_frame(find_stream())
+    return {"jpeg": jpeg, "source": "watchtower", "taken": 0} if jpeg else None
+
+
+def cam_picture(printer):
+    """The picture to show for a printer, or None: {"jpeg", "source", "taken", "turn",
+    "note"}. Its second camera if it has one with a picture to give, else its own. source is
+    "direct" or "watchtower"; taken, when a direct picture arrived, in milliseconds (else 0);
+    turn, whether the camera is mounted upside down (Watchtower only turns the picture on
+    its own pages, so every source needs it); note says all this in words."""
+    missing = ""
+    cam = second_camera(printer)
+    if cam:
+        way = second_way(printer, cam)
+        got = _picture(way, lambda: stream_of(printer, cam))
+        why = second_why_not(printer, cam)
+        error, refused, _live = direct_state(way)
+        if refused:
+            why += " (Settings, Second cameras)"
+        if got and got["source"] == "direct":
+            return dict(got, turn=cam["turn"],
+                        note="Live from %s, this printer's second camera" % cam["name"])
+        if got:
+            return dict(got, turn=cam["turn"],
+                        note="%s, this printer's second camera, through Watchtower%s"
+                             % (cam["name"], ": " + why if why else ""))
+        missing = ". Its second camera, %s, can't be shown: %s" % (
+            cam["name"], "Watchtower has no picture of it" + (
+                ", and read directly " + why if refused else "") if refused or not way
+            else error or "it hasn't answered yet")
+    got = _picture(own_way(printer), lambda: stream_of(printer))
+    if not got:
+        return None
+    why = own_why_not(printer)
+    return dict(got, turn=bool(((fw_targets().get(printer) or {}).get("cam") or {}).get("turn")),
+                note=("Live from the printer" if got["source"] == "direct"
+                      else "Picture from Watchtower" + (": " + why if why else "")) + missing)
+
+
+def camera_list():
+    """What /api/cameras answers: the printers with a picture to show, and for Settings the
+    second cameras, how each is shown and whether a login is saved for it (not the login)."""
+    streams, err = cam_streams()
+    # A camera that is read directly has a picture whether or not Watchtower lists a stream.
+    direct, second = set(), []
+    for printer in fw_targets():
+        cam = second_camera(printer)
+        if own_way(printer) or (cam and second_way(printer, cam)):
+            direct.add(printer)
+        if cam:
+            way, why = second_way(printer, cam), second_why_not(printer, cam)
+            live = bool(way) and direct_state(way)[2]
+            second.append({
+                "printer": printer, "camera": cam["name"], "live": live, "why": "" if live else why,
+                "how": "Live" if live else "Through Watchtower" if stream_of(printer, cam)
+                       else "No picture",
+                "canLogin": bool(way),
+                "hasLogin": cam["name"] in camera_logins().get(printer, {})})
+    return {"enabled": all(cam_creds()), "error": "" if direct and not streams else err,
+            "printers": sorted(set(streams) | direct), "second": second}
+
+
+def camera_login_save(data):
+    """(status, body) for POST /api/cameras/login: try a second camera's login and keep it
+    unless the camera turns it down; without a user name and password, forget the saved one."""
+    printer, name = str(data.get("printer") or ""), str(data.get("camera") or "")
+    user, password = str(data.get("user") or "").strip(), str(data.get("password") or "")
+    cam = next((c for c in (fw_targets().get(printer) or {}).get("added") or []
+                if c["name"] == name), None)
+    if not cam:
+        return 404, {"error": "Watchtower doesn't list that camera any more."}
+    if password and not user:
+        return 400, {"error": "Enter the user name too."}
+    if max(len(user), len(password)) > 200 or re.search(r"[\x00-\x1f\x7f]", user + password):
+        return 400, {"error": "That user name or password can't be used."}
+    if user:
+        way = second_way(printer, cam, (user, password))
+        if not way:
+            return 400, {"error": "This camera can't be read directly."}
+        with DIRECT_LOCK:
+            if way in DIRECT and not DIRECT[way]["running"]:
+                del DIRECT[way]                      # tried before: try it again now
+        direct_frame(way, wait=12)
+        if direct_state(way)[1]:
+            return 400, {"error": "The camera refused that user name or password."}
+    with LOCK:
+        logins = camera_logins()
+        logins.setdefault(printer, {}).pop(name, None)
+        if user:
+            logins[printer][name] = {"user": user, "password": password}
+        CFG["CAMERA_LOGINS"] = {p: cams for p, cams in logins.items() if cams}
+        save_config()
+    return 200, {"ok": True}
 
 
 # ---- Queue and filament ----------------------------------------------------------------
@@ -1823,7 +2061,8 @@ _FAMILIES = (
               ("max3", "qidi-max3"), ("xmax3", "qidi-max3"))),
     ("snapmaker", (("u1", "snapmaker-u1"),)),
     ("bambu", (("p1", "p1"), ("x1e", "x1e"), ("x1", "x1"), ("a1m", "a1mini"), ("a1", "a1"),
-               ("p2s", "p2s"), ("h2d", "h2d"), ("h2s", "h2s"), ("h2c", "h2c"), ("x2d", "x2d"))),
+               ("a2l", "a2l"), ("p2s", "p2s"), ("h2d", "h2d"), ("h2s", "h2s"), ("h2c", "h2c"),
+               ("x2d", "x2d"))),
 )
 
 
@@ -2466,7 +2705,8 @@ FW_MAX = 2 * 1024 ** 3            # largest file accepted
 FW_AT_ONCE = 3                    # printers copied to at the same time
 FW_PORT = int(os.environ.get("PRINTER_FTPS_PORT") or 990)    # the printers' FTPS port
 FW_LOCK = threading.Lock()
-FW = {"jobs": {}, "uploading": False, "targets": {}, "targets_at": 0}
+FW = {"jobs": {}, "uploading": False, "targets": {}, "targets_due": 0}
+FW_READING = threading.Lock()    # held by whoever is reading the printers' details
 FW_SLOTS = threading.Semaphore(FW_AT_ONCE)
 FW_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,150}")
 
@@ -2598,14 +2838,44 @@ def fw_remove():
 
 
 def fw_targets():
-    """{printer name: {"host", "code", "model"}} from Watchtower's logged-in printer list.
-    The access codes stay in this process: nothing here is sent to the page."""
+    """{printer name: {"host", "code", "model", "bambu", "cam", "added"}} from Watchtower's
+    logged-in printer list, read at most once a minute: cam is the printer's own camera, added
+    the ones put beside it (see camera_details). The access codes and camera logins stay in
+    this process: nothing here is sent to the page."""
     if not (all(cam_creds()) and root_url()):
         return {}
-    now = time.time()
     with FW_LOCK:
-        if FW["targets"] and now - FW["targets_at"] < 60:
+        known, due = FW["targets"], FW["targets_due"]
+    if time.time() < due:
+        return known
+    if known:
+        # The live pictures ask several times a second. They carry on with what is known while
+        # the list is read again on the side, however long Watchtower takes, or stays away.
+        if FW_READING.acquire(blocking=False):
+            threading.Thread(target=_refresh_targets, daemon=True).start()
+        return known
+    FW_READING.acquire()
+    return _refresh_targets()
+
+
+def _refresh_targets():
+    """Read the printers' details, unless somebody has just done so. The caller has taken
+    FW_READING; this lets it go."""
+    try:
+        with FW_LOCK:
+            if time.time() < FW["targets_due"]:
+                return FW["targets"]
+        found = _read_targets()
+        with FW_LOCK:
+            FW["targets_due"] = time.time() + (60 if found else 30)
+            if found:
+                FW["targets"] = found
             return FW["targets"]
+    finally:
+        FW_READING.release()
+
+
+def _read_targets():
     found = {}
     try:
         data = _unwrap(json.loads(cam_fetch("/api/printers")))
@@ -2615,33 +2885,29 @@ def fw_targets():
             if not isinstance(p, dict) or not p.get("name"):
                 continue
             mqtt = p.get("mqtt_settings") if isinstance(p.get("mqtt_settings"), dict) else {}
-            cams = [c for c in p.get("cameras") or [] if isinstance(c, dict)]
             kind = " ".join(str(p.get(k) or "") for k in ("make", "plugin", "type")).lower()
+            addresses = {str(a).strip() for a in (p.get("ip_address"), mqtt.get("broker")) if a}
+            own, added = [], []
+            for c in p.get("cameras") or []:
+                if isinstance(c, dict):
+                    (own if _is_own_camera(c, addresses) else added).append(c)
+            own.sort(key=lambda c: "chamber" not in str(c.get("name") or "").lower())
             # Watchtower hides the access codes it holds (they come back as "***...***"),
             # so a code normally has to be entered in the firmware dialog; one that does
             # come through whole is used.
             theirs = str(mqtt.get("password")
-                         or next((c["access_code"] for c in cams if c.get("access_code")), "")
+                         or next((c["access_code"] for c in own if c.get("access_code")), "")
                          or "")
+            on = [camera_details(c) for c in own if c.get("enabled", True)]
             found[str(p["name"])] = {
-                # The address Watchtower's own connection to the printer uses comes first:
-                # that one is known to be current.
-                "host": str(mqtt.get("broker") or p.get("ip_address") or "").strip(),
+                "host": str(p.get("ip_address") or mqtt.get("broker") or "").strip(),
                 "code": "" if "*" in theirs else theirs,
                 "model": str(p.get("model") or ""),
                 "bambu": "bambu" in kind or not kind.strip(),
-                # how Watchtower itself is told to reach the camera (no secrets here)
-                "cam": next(({"protocol": str(c.get("protocol") or "").lower(),
-                              "ip": str(c.get("ip") or "").strip(),
-                              "user": str(c.get("username") or "").strip(),
-                              "port": c.get("port"), "path": str(c.get("path") or "")}
-                             for c in sorted(cams, key=lambda c: "chamber" not in
-                                             str(c.get("name") or "").lower())
-                             if c.get("enabled", True)), {})}
+                "cam": on[0] if on else {},
+                "added": [camera_details(c) for c in added if c.get("enabled", True)]}
     except Exception:
         pass
-    with FW_LOCK:
-        FW.update(targets=found, targets_at=time.time() if found else 0)
     return found
 
 
@@ -3385,17 +3651,7 @@ class Handler(BaseHTTPRequestHandler):
             fresh = "fresh=1" in self.path.partition("?")[2].split("&")
             self.send(200, json.dumps(dict(queue_data(fresh), requeue=requeue_notes())).encode())
         elif path == "/api/cameras":
-            streams, err = cam_streams()
-            # Printers read directly have a picture whether or not Watchtower lists one.
-            own = [n for n in printer_codes() if direct_target(n)]
-            self.send(200, json.dumps({"enabled": all(cam_creds()),
-                                       "error": "" if own and not streams else err,
-                                       "printers": sorted(set(streams) | set(own)),
-                                       "direct": direct_cameras(),
-                                       # why the others come through Watchtower
-                                       "why": {n: direct_why_not(n)
-                                               for n in set(streams) | set(own)
-                                               if direct_why_not(n)}}).encode())
+            self.send(200, json.dumps(camera_list()).encode())
         elif path.startswith("/api/camera/"):
             # ?after=<time> is the picture the page already has: nothing is sent back
             # (204) until there is a newer one, so a page can ask often and cheaply.
@@ -3403,16 +3659,15 @@ class Handler(BaseHTTPRequestHandler):
                 after = int(urllib.parse.parse_qs(self.path.partition("?")[2]).get("after", ["0"])[0])
             except ValueError:
                 after = 0
-            name = urllib.parse.unquote(path[len("/api/camera/"):])
-            jpeg, source, taken = cam_picture(name, after)
-            # Why a picture isn't the printer's own, for the page's tooltip.
-            why = "" if source == "direct" else direct_why_not(name)
-            if jpeg is None:
+            got = cam_picture(urllib.parse.unquote(path[len("/api/camera/"):]))
+            if not got:
                 self.send(404, b'{"error":"No camera frame"}')
             else:
-                self.send(200 if jpeg else 204, jpeg, "image/jpeg",
-                          extra={"X-Camera-Source": source, "X-Camera-Taken": str(taken),
-                                 "X-Camera-Why": re.sub(r"[^ -~]", "?", why)[:300]})
+                old = after and got["taken"] and got["taken"] <= after
+                self.send(204 if old else 200, b"" if old else got["jpeg"], "image/jpeg", extra={
+                    "X-Camera-Source": got["source"], "X-Camera-Taken": str(got["taken"]),
+                    "X-Camera-Turn": "180" if got["turn"] else "0",
+                    "X-Camera-Note": urllib.parse.quote(got["note"][:400])})
         elif path == "/api/printers":
             status, body, ra = upstream("GET", "/printers")
             if status == 200:
@@ -3581,6 +3836,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.authed():
             self.send(401, b'{"error":"Log in to use this page.","login":true}')
+            return
+        if parts == ["", "api", "cameras", "login"]:
+            try:
+                data = json.loads(raw or b"{}")
+            except ValueError:
+                data = {}
+            status, out = camera_login_save(data if isinstance(data, dict) else {})
+            self.send(status, json.dumps(out).encode())
             return
         if parts[:3] == ["", "api", "printer-firmware"] and len(parts) == 4:
             try:
