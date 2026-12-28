@@ -52,6 +52,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import struct
@@ -546,11 +547,16 @@ def cam_streams():
 # Pictures straight from the printer, where that can be done. Bambu's P1 and A1 printers
 # serve their camera as a run of JPEGs on port 6000 (TLS, logged in with the access code),
 # about one a second, which needs nothing but a socket. Their X1, X2, H2 and P2 printers
-# serve video (RTSP) instead, which would need a video decoder, so those still come through
-# Watchtower. A printer is read directly once its access code has been entered (in the
-# printer firmware dialog); if that fails, Watchtower's picture is used for a minute before
-# trying again.
+# serve video instead (RTSP over TLS, port 322), which is read with ffmpeg when that is
+# installed (it is in the Docker image): one ffmpeg per printer being looked at, decoding
+# only the key frames and handing over a JPEG a second. Without ffmpeg those printers
+# come through Watchtower. A printer is read directly once its access code has been
+# entered (in the printer firmware dialog); if that fails, Watchtower's picture is used
+# for a minute before trying again.
 DIRECT_PORT = int(os.environ.get("PRINTER_CAMERA_PORT") or 6000)
+RTSP_PORT = int(os.environ.get("PRINTER_RTSP_PORT") or 322)
+RTSP_MODELS = ("x1", "x1e", "p2s", "h2d", "h2s", "h2c", "x2d")
+FFMPEG = shutil.which("ffmpeg")
 DIRECT_IDLE = 20                 # seconds without a request before the connection is dropped
 DIRECT_FRESH = 6                 # seconds a direct picture counts as current
 DIRECT_RETRY = 60                # seconds to leave a printer alone after a failure
@@ -558,16 +564,20 @@ DIRECT = {}                      # printer -> {"at", "jpeg", "want", "running", 
 
 
 def direct_target(printer):
-    """(host, access code) if the named printer's camera can be read directly, else None."""
+    """(kind, host, access code) if the named printer's camera can be read directly, else
+    None. kind is "jpeg" (P1, A1: pictures) or "rtsp" (the others: video, through ffmpeg)."""
     code = printer_codes().get(printer)
     if not code:
         return None
     t = fw_targets().get(printer)
     if not t or not t["bambu"] or not t["host"]:
         return None
-    if model_family(t["model"], "bambu") not in ("p1", "a1", "a1mini"):
-        return None
-    return t["host"], code
+    family = model_family(t["model"], "bambu")
+    if family in ("p1", "a1", "a1mini"):
+        return "jpeg", t["host"], code
+    if family in RTSP_MODELS and FFMPEG:
+        return "rtsp", t["host"], code
+    return None
 
 
 def _read_exact(sock, size):
@@ -578,6 +588,68 @@ def _read_exact(sock, size):
             raise OSError("the printer closed the connection")
         data += chunk
     return bytes(data)
+
+
+def _ffmpeg_args(url):
+    """ffmpeg's arguments for turning a printer's video into a JPEG a second on stdout.
+    Only key frames are decoded, which keeps the work small."""
+    return [FFMPEG, "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
+            "-skip_frame", "nokey", "-i", url, "-an",
+            "-vf", "fps=1,scale='min(1280,iw)':-2", "-q:v", "5",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+
+
+def _rtsp_reader(printer, host, code):
+    """The same for a printer that sends video: run ffmpeg on it and keep its newest JPEG."""
+    import select
+    error, proc, said = "", None, []
+    try:
+        url = "rtsps://bblp:%s@%s:%d/streaming/live/1" % (
+            urllib.parse.quote(code, safe=""), host, RTSP_PORT)
+        proc = subprocess.Popen(_ffmpeg_args(url), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def listen():                               # keep the end of what ffmpeg complains of
+            for line in proc.stderr:
+                said.append(line.decode("utf-8", "replace").strip())
+                del said[:-3]
+        threading.Thread(target=listen, daemon=True).start()
+        out, buf = proc.stdout.fileno(), b""
+        while True:
+            if not select.select([out], [], [], 20)[0]:
+                raise OSError("no picture for 20 seconds")
+            chunk = os.read(out, 262144)
+            if not chunk:
+                raise OSError("the video ended")
+            buf += chunk
+            while True:                              # JPEGs end with FF D9
+                end = buf.find(b"\xff\xd9")
+                if end < 0:
+                    break
+                jpeg, buf = buf[:end + 2], buf[end + 2:]
+                start = jpeg.find(b"\xff\xd8")
+                if start >= 0:
+                    with CAM_LOCK:
+                        DIRECT[printer].update(at=time.time(), jpeg=jpeg[start:], error="")
+            if len(buf) > 8_000_000:
+                raise OSError("unexpected reply")
+            with CAM_LOCK:
+                if time.time() - DIRECT[printer]["want"] > DIRECT_IDLE:
+                    return
+    except Exception as e:
+        time.sleep(0.2)                              # let ffmpeg's own words arrive
+        # Never repeat the address ffmpeg was given: it carries the access code.
+        words = "; ".join(w for w in said if "rtsps://" not in w)[:160]
+        error = words or str(getattr(e, "strerror", None) or e) or e.__class__.__name__
+    finally:
+        if proc:
+            proc.kill()
+            proc.wait()
+        with CAM_LOCK:
+            d = DIRECT[printer]
+            d["running"] = False
+            if error:
+                d.update(error=error, retry_at=time.time() + DIRECT_RETRY)
 
 
 def _direct_reader(printer, host, code):
@@ -627,7 +699,8 @@ def direct_frame(printer):
             return None
         if not d["running"]:
             d["running"] = True
-            threading.Thread(target=_direct_reader, daemon=True, args=(printer,) + target).start()
+            threading.Thread(target=_rtsp_reader if target[0] == "rtsp" else _direct_reader,
+                             daemon=True, args=(printer,) + target[1:]).start()
     deadline = now + 6                               # the first picture takes a moment
     while time.time() < deadline:
         with CAM_LOCK:

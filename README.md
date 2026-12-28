@@ -192,13 +192,19 @@ With the Watchtower login set, each card shows a snapshot that refreshes every 5
 has several; printers with no online camera show no picture.
 
 **Straight from the printer.** The pictures normally come through Watchtower. For a
-Bambu P1 or A1 printer whose access code has been entered (**Settings → Printer
-firmware → Set access code**), MakeReady reads the camera from the printer itself
-instead: one connection to the printer (port 6000) while a page is showing it, dropped
-20 seconds after the last look. Hovering over a picture says which source it has. If
-the printer can't be read (wrong code, unreachable from the server), Watchtower's
-picture is used and the printer is tried again a minute later. Bambu's X1, X2, H2 and
-P2 printers send video, not pictures, so theirs still come through Watchtower.
+Bambu printer whose access code has been entered (**Settings → Printer firmware → Set
+access code**), MakeReady reads the camera from the printer itself instead:
+
+- **P1 and A1** printers send pictures (port 6000), read as they are.
+- **X1, X2, H2 and P2** printers send video (port 322), read with ffmpeg, which is in
+  the Docker image. Only the key frames are decoded, for one picture a second. On an X1
+  the printer's own **LAN Mode Liveview** setting has to be on. Run outside Docker
+  without ffmpeg installed, these printers stay with Watchtower.
+
+There is one connection per printer while a page is showing it, dropped 20 seconds
+after the last look. Hovering over a picture says which source it has. If the printer
+can't be read (wrong code, unreachable from the server), Watchtower's picture is used
+and the printer is tried again a minute later.
 
 ### Loaded filament and waiting jobs
 

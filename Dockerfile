@@ -1,5 +1,8 @@
 FROM python:3.13-alpine
 
+# ffmpeg reads the cameras of printers that send video, not pictures (see "Cameras").
+RUN apk add --no-cache ffmpeg
+
 WORKDIR /app
 COPY server.py index.html LICENSE ./
 
