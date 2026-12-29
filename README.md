@@ -145,6 +145,7 @@ same name. Environment variables win.
 | `PAGE_PASSWORD` | The page password, in plain text; takes precedence over one set in Settings. Set only this way, devices may have to log in again after a restart |
 | `CONFIG_DIR` | Folder holding `config.json` (environment only) |
 | `REREAD_GAP` | Seconds to wait between AMS slots when re-reading tags, default `15` (environment only) |
+| `PRINTER_CAMERA_FPS` | Pictures a second taken from a camera that sends video, 1 to 15, default `5`; see [Cameras](#cameras) (environment only) |
 | `WATCHTOWER_URL`, `WATCHTOWER_API_KEY`, `WATCHTOWER_USERNAME`, `WATCHTOWER_PASSWORD` | The same values as the Settings dialog |
 
 ## Using the page
@@ -187,30 +188,50 @@ waiting, e.g. `(2) MakeReady`.
 
 ### Cameras
 
-With the Watchtower login set, each card shows a snapshot that refreshes every 5 seconds
-(a still image, not live video; see below for live pictures). A camera named "chamber" is preferred when a printer
-has several; printers with no online camera show no picture.
+With the Watchtower login set, each card shows the printer's camera. By default that is a
+snapshot from Watchtower every 5 seconds; read straight from the camera it is live (see
+below). Printers with no online camera show no picture.
 
-**Live, straight from the printer.** The pictures normally come through Watchtower, as
-stills every five seconds. For a Bambu printer whose access code has been entered
-(**Settings → Printer firmware → Set access code**), MakeReady reads the camera from
-the printer itself and the page shows it as it moves:
+**Second cameras.** When a printer has another camera in Watchtower (added there as type
+*External*, a Tapo for example), that one is shown in place of the printer's own. If it is
+switched off or disabled in Watchtower, or can't be reached, the printer's own camera is
+used until it is back. With several, one that is online is shown. A camera set to
+*Rotate* in Watchtower is turned the right way up here too.
 
-- **P1 and A1** printers send about one picture a second (port 6000): that is as fast
-  as those cameras go.
-- **Every other Bambu printer** (X1, X2, H2, P2 and newer) sends video (port 322), read
-  with ffmpeg, which is in the Docker image, at five pictures a second. Set
-  `PRINTER_CAMERA_FPS` (1 to 15) for more or fewer: more is smoother and costs the
-  server more processor time for each printer being watched. On an X1 the printer's
-  own **LAN Mode Liveview** setting has to be on. Run outside Docker without ffmpeg
-  installed, these printers stay with Watchtower.
+**Live pictures.** MakeReady reads a camera directly when it can, and the page then shows
+it as it moves:
 
-There is one connection per printer while a page is showing it, dropped 20 seconds
-after the last look. **Hover over a picture** to see where it comes from: "Live from
-the printer", or "Picture from Watchtower" with the reason the printer isn't being
-read (no access code set, or what went wrong). After a failure Watchtower's picture is
-used and the printer is tried again a minute later. The server must be able to reach
-the printers on those ports.
+- **A second camera** that sends RTSP or HTTP video, using the address it has in
+  Watchtower. Most need a login. If it is part of that address in Watchtower
+  (`user:password@192.168.1.50`) and Watchtower passes it on, there is nothing to do;
+  otherwise use **Settings → Second cameras → Set login**. It is tried on the camera
+  first and only kept if the camera takes it. For a Tapo it is the *camera account* made in
+  the Tapo app (the camera's settings, Advanced Settings, Camera Account), not your Tapo
+  login.
+- **A Bambu P1, A1 or A2L** sends about one picture a second (port 6000), which is as fast as
+  those cameras go. Like the next, it needs its access code (**Settings → Printer
+  firmware → Set access code**).
+- **Any other Bambu printer** (X1, X2, H2, P2 and newer) sends video (port 322). On an X1
+  the printer's own **LAN Mode Liveview** setting has to be on.
+
+Video is read with ffmpeg, which is in the Docker image, at five pictures a second. Set
+`PRINTER_CAMERA_FPS` (1 to 15) for more or fewer: more is smoother and costs the server
+more processor time for each camera being watched. Run outside Docker without ffmpeg
+installed, cameras that send video stay with Watchtower.
+
+**Hover over a picture** to see which camera it is and, if it isn't live, why not; second
+cameras are also listed in Settings. After a failure Watchtower's picture is used and the
+camera is tried again a minute later. A second camera that refuses its login is left for
+half an hour, or until the login is changed: some lock everybody out for a while after
+repeated wrong ones. The server must be able to reach the cameras on their ports.
+
+A camera is only read while a page is showing it, over one connection, and let go 20
+seconds after the last look. Watchtower's documentation says the video cameras built into
+Bambu printers accept **one viewer at a time**. So while a page shows such a camera live,
+Watchtower may not get its picture, which its spaghetti detection and Auto-Ready also use.
+To leave a printer's own camera to Watchtower, clear its access code here (sending
+firmware needs the code too). A second camera isn't affected, and while one is shown the
+printer's own is left alone.
 
 ### Loaded filament and waiting jobs
 
@@ -584,9 +605,10 @@ all external contributors" on.
 - **Printer access codes:** the codes entered in the firmware dialog are kept in
   `config.json` on the server (readable only by the account MakeReady runs as) and used
   only to copy firmware to that printer and to read its camera; the page can set them
-  but never read them. The
-  printer's certificate can't be checked against its address, so the access code is what
-  identifies it.
+  but never read them. The printer's certificate can't be checked against its address, so
+  the access code is what identifies it. Logins for second cameras are kept the same way
+  and used only for that camera, at the address Watchtower has for it. RTSP and plain
+  HTTP aren't encrypted, here or in Watchtower: keep cameras on a network you trust.
 - **Open without the password:** the home-screen icons and the page's name, and the
   calls made by displays, which carry their own tokens.
 - **Other websites can't drive it:** cross-origin requests are refused and the page
@@ -613,7 +635,8 @@ Private web API, using the Watchtower login:
 
 | Page calls | Watchtower call |
 |---|---|
-| `GET /api/cameras`, `GET /api/camera/{name}` | `GET /api/system/streams`, `GET /api/go2rtc/frame.jpeg?src=…` |
+| `GET /api/cameras`, `GET /api/camera/{name}` | `GET /api/system/streams`, `GET /api/printers`, `GET /api/go2rtc/frame.jpeg?src=…`, or the camera itself |
+| `POST /api/cameras/login` | nothing: the login is tried on the camera itself |
 | `GET /api/queue` | `GET /api/queue` (waiting jobs, and those being sent), `GET /api/filament/assignments`, `GET /api/printers`, and `GET /api/orders/{id}` once per order for its number. Colour names also use `GET {base}/spools` from the public API |
 | `POST /api/printers/{name}/reread-filament` | Socket.IO event `printer_command` with `{"command":"read_slot_rfid","args":{"ams_index","tray_index"}}`, once per AMS slot |
 | `POST /api/queue/{id}/next` | `GET /api/auth/csrf-token`, then `POST /api/queue/reorder` with `{"job_order":[…]}`: every waiting job's id, the chosen one first |
